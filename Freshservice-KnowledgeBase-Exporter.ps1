@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-# Freshservice KB Export v3.5.1-preview.1: automatic Analytics inventory and SecureString-protected preferences
+# Freshservice KB Export v3.5.1-preview.2: automatic Analytics inventory and SecureString-protected preferences
 
 [CmdletBinding()]
 param([string]$ResumeTransfer)
@@ -333,7 +333,7 @@ namespace FreshserviceFolderPicker {
 function Get-ExportConfiguration {
     $Settings = Read-FreshserviceSettings
     $Form = New-Object System.Windows.Forms.Form
-    $Form.Text = 'Freshservice - Knowledge Base Export v3.5.1-preview.1'
+    $Form.Text = 'Freshservice - Knowledge Base Export v3.5.1-preview.2'
     $Form.Size = New-Object System.Drawing.Size(790, 780)
     $Form.StartPosition = 'CenterScreen'
     $Form.FormBorderStyle = 'FixedDialog'
@@ -678,10 +678,6 @@ function Get-ExportConfiguration {
         }
         if (-not (Test-Path -LiteralPath $ExportPath -PathType Container)) {
             Show-WarningMessage -Title 'Invalid destination folder' -Message "Destination folder not found:`r`n$ExportPath"
-            continue
-        }
-        if ($ExportPath.Length -gt 120) {
-            Show-WarningMessage -Title 'Path too long' -Message 'Choose a shorter export destination, for example inside your Windows user profile.'
             continue
         }
         $Configuration = [PSCustomObject]@{
@@ -2494,7 +2490,14 @@ function New-ExportStagingSession {
         throw 'The selected export destination does not exist.'
     }
     $Base = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'FSKB'
+    if ($Parent.TrimEnd('\') -ieq $Base -or
+        $Parent.StartsWith($Base + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Select an export destination outside the local FSKB staging directory.'
+    }
     [void](New-Item -ItemType Directory -Path $Base -Force)
+    if ((Get-Item -LiteralPath $Base -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'The local FSKB staging directory must not be a reparse point.'
+    }
     $Token = [Guid]::NewGuid().ToString('N').Substring(0,12)
     $Session = Join-Path $Base $Token
     $Root = Join-Path $Session 'export'
@@ -2607,20 +2610,47 @@ function Complete-ExportTransfer {
         [IO.Path]::GetFileName($ManifestPath) -ine 'transfer-manifest.json') {
         throw 'Select an original transfer manifest from the local FSKB staging directory.'
     }
+    if ((Get-Item -LiteralPath $Session -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'The staging session must not be a reparse point.'
+    }
     $Root = Join-Path $Session 'export'
+    $script:CurrentExportRoot = $Session
+    # Keep the exclusive lock outside the session so cleanup runs while
+    # the lock is held. DeleteOnClose releases it after process failure.
+    $LockPath = Join-Path $Base (([IO.Path]::GetFileName($Session)) + '.lock')
+    $Lock = [IO.FileStream]::new($LockPath, [IO.FileMode]::OpenOrCreate,
+        [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+    try {
     $Manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
     if ($Manifest.Version -ne 1 -or @($Manifest.Batches).Count -eq 0) { throw 'Unsupported or empty transfer manifest.' }
     $FinalRoot = [string]$Manifest.Destination
     $Token = [IO.Path]::GetFileName($Session).Substring(0,6)
     if ($FinalRoot -notmatch ('[\\]Freshservice-KB-Report-Export-\d{8}-\d{6}-' + $Token + '$') -or
+        $FinalRoot -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+\\)' -or
+        $FinalRoot -match '(^|[\\/])(\.\.?)([\\/]|$)' -or
         $FinalRoot.StartsWith($Base + '\', [StringComparison]::OrdinalIgnoreCase)) {
         throw 'Invalid destination in transfer manifest.'
     }
     $Log = Join-Path $Session 'transfer.log'
-    $script:CurrentExportRoot = $Session
-    # Prevent a second process from using the same recovery session.
-    $Lock = [IO.File]::Open((Join-Path $Session 'transfer.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-    try {
+    # Validate batch membership before any copy. Recursive Robocopy must not
+    # pick up unexpected files added to staging after extraction.
+    $ExpectedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($Batch in @($Manifest.Batches)) {
+        $BatchPrefix = ''
+        if ($Batch.Directory) {
+            [void](Get-TransferFilePath -Root $Root -Relative $Batch.Directory)
+            $BatchPrefix = ([string]$Batch.Directory).TrimEnd('\') + '\'
+        }
+        foreach ($Entry in @($Batch.Files)) {
+            [void](Get-TransferFilePath -Root $Root -Relative $Entry.Relative)
+            if ($Entry.SHA256 -notmatch '^[A-Fa-f0-9]{64}$' -or
+                -not ([string]$Entry.Relative).StartsWith($BatchPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+                (-not $Batch.Recursive -and ([string]$Entry.Relative).Substring($BatchPrefix.Length).Contains('\')) -or
+                -not $ExpectedPaths.Add([string]$Entry.Relative)) {
+                throw 'Invalid or duplicate file entry in transfer manifest.'
+            }
+        }
+    }
     $Count = 0
     $BatchNumber = 0
     # Resume is deliberately limited to the exporter-owned staging session.
@@ -2629,6 +2659,9 @@ function Complete-ExportTransfer {
         foreach ($Item in @((Get-Item -LiteralPath $Root -Force)) + @(Get-ChildItem -LiteralPath $Root -Recurse -Force)) {
             if ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
                 throw 'Unexpected reparse point in the staging directory.'
+            }
+            if (-not $Item.PSIsContainer -and -not $ExpectedPaths.Contains($Item.FullName.Substring($Root.Length + 1))) {
+                throw 'Unexpected staged files remain. No transfer was attempted.'
             }
         }
         Invoke-ExportRobocopy -Source $Root -Destination $FinalRoot -FileArguments @('/E','/XF','*') -Log $Log
@@ -2699,12 +2732,15 @@ function Complete-ExportTransfer {
     if ([FsKbTransferNative]::Hash($Receipt) -ne [FsKbTransferNative]::Hash($FinalRoot + '\transfer-receipt.txt')) {
         throw 'Transfer receipt verification failed.'
     }
+    $script:CurrentExportRoot = $FinalRoot
+    # Verified files now reside in the destination. A cleanup problem must
+    # not turn a verified transfer into a reported export failure.
+    $CleanupWarning = ''
+    try { Remove-Item -LiteralPath $Session -Recurse -Force -ErrorAction Stop }
+    catch { $CleanupWarning = "Transfer verified, but temporary metadata could not be fully removed. Review: $Session" }
+    return [PSCustomObject]@{ ExportRoot = $FinalRoot; VerifiedFiles = $Count; Batches = $BatchNumber; CleanupWarning = $CleanupWarning }
     }
     finally { $Lock.Dispose() }
-    $script:CurrentExportRoot = $FinalRoot
-    # Verified files now reside in the destination. Remove only our session.
-    Remove-Item -LiteralPath $Session -Recurse -Force -ErrorAction Stop
-    return [PSCustomObject]@{ ExportRoot = $FinalRoot; VerifiedFiles = $Count; Batches = $BatchNumber }
 }
 
 
@@ -3161,6 +3197,7 @@ function Export-FreshserviceKnowledgeBaseFromReport {
     return [PSCustomObject]@{
         ExportRoot       = $Transfer.ExportRoot
         VerifiedFiles    = $Transfer.VerifiedFiles
+        CleanupWarning   = $Transfer.CleanupWarning
         SourceRowCount   = $SourceRows.Count
         UniqueIdCount    = $SourceArticles.Count
         CategoryCount    = $Categories.Count
@@ -3194,7 +3231,11 @@ try {
         $Transfer = Complete-ExportTransfer -ManifestPath $ResumeTransfer -ProgressWindow $ProgressWindow
         Close-ProgressWindow -ProgressWindow $ProgressWindow
         $ProgressWindow = $null
-        Show-InformationMessage -Title 'Transfer completed' -Message "Verified files: $($Transfer.VerifiedFiles)`r`n`r`nFolder:`r`n$($Transfer.ExportRoot)"
+        $TransferMessage = "Verified files: $($Transfer.VerifiedFiles)`r`n`r`nFolder:`r`n$($Transfer.ExportRoot)"
+        if ($Transfer.CleanupWarning) {
+            Show-WarningMessage -Title 'Transfer completed with warnings' -Message ($TransferMessage + "`r`n`r`n" + $Transfer.CleanupWarning)
+        }
+        else { Show-InformationMessage -Title 'Transfer completed' -Message $TransferMessage }
         exit 0
     }
     $Configuration = Get-ExportConfiguration
@@ -3238,7 +3279,7 @@ try {
         "The CSV inventory was generated. The XLSX file could not be created because Microsoft Excel was unavailable."
     }
 
-    if ($Result.FailureCount -eq 0 -and $Result.ErrorCount -eq 0) {
+    if ($Result.FailureCount -eq 0 -and $Result.ErrorCount -eq 0 -and -not $Result.CleanupWarning) {
         $Message = @"
 Export completed successfully.
 
@@ -3293,11 +3334,13 @@ $($Result.ExportRoot)
 Details are available in export-errors.csv and export.log.
 "@
 
+        if ($Result.CleanupWarning) { $Message += "`r`n`r`n" + $Result.CleanupWarning }
         Show-WarningMessage -Message $Message -Title 'Freshservice export completed with warnings'
     }
 
     if ($Configuration.OpenFolder -and (Test-Path -LiteralPath $Result.ExportRoot -PathType Container)) {
-        Start-Process -FilePath $Result.ExportRoot
+        try { Start-Process -FilePath $Result.ExportRoot }
+        catch { Show-WarningMessage -Title 'Folder not opened' -Message 'The export was verified, but Windows could not open the destination folder automatically.' }
     }
 }
 catch {
