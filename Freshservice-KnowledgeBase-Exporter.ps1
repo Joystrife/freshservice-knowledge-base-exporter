@@ -2123,7 +2123,875 @@ function Get-RemoteImageBytes {
                     $Mime = if ($null -ne $Response.Content.Headers.ContentType) {
                         [string]$Response.Content.Headers.ContentType.MediaType
                     } else { '' }
-                    if ($Mime -notmatch '^image/(png|jpeg|jpg|gif|bmp|webp|x-png)$') {
+                    if ($Mime -and $Mime -notmatch '^image/(png|jpeg|jpg|gif|bmp|tiff|webp|x-png)
+                        throw "Unsupported image content type: $Mime"
+                    }
+                    $Length = $Response.Content.Headers.ContentLength
+                    if ($null -ne $Length -and $Length -gt $MaximumBytes) { throw 'Image exceeds the configured size limit.' }
+                    $InputStream = $Response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                    $Buffer = New-Object byte[] 65536
+                    $Output = [IO.MemoryStream]::new()
+                    try {
+                        while (($Count = $InputStream.Read($Buffer, 0, $Buffer.Length)) -gt 0) {
+                            if (($Output.Length + $Count) -gt $MaximumBytes) { throw 'Image exceeds the configured size limit.' }
+                            $Output.Write($Buffer, 0, $Count)
+                        }
+                        return $Output.ToArray()
+                    }
+                    finally {
+                        $InputStream.Dispose()
+                        $Output.Dispose()
+                    }
+                }
+                finally { $Response.Dispose() }
+            }
+            finally { $Request.Dispose() }
+        }
+        throw 'Image redirect limit reached.'
+    }
+    finally {
+        $Client.Dispose()
+        $Handler.Dispose()
+    }
+}
+
+function Save-ArticleImageAsPng {
+    param([Parameter(Mandatory)][byte[]]$Bytes, [Parameter(Mandatory)][string]$Path)
+    Add-Type -AssemblyName System.Drawing
+    $Memory = [IO.MemoryStream]::new($Bytes, 0, $Bytes.Length, $false)
+    try {
+        $Image = [Drawing.Image]::FromStream($Memory, $true, $true)
+        try { $Image.Save($Path, [Drawing.Imaging.ImageFormat]::Png) }
+        finally { $Image.Dispose() }
+    }
+    finally { $Memory.Dispose() }
+}
+
+function Save-ArticleMedia {
+    param(
+        [Parameter(Mandatory)][string]$Html,
+        [Parameter(Mandatory)][string]$ArticleDirectory,
+        [Parameter(Mandatory)][string]$ArticleBaseName,
+        [Parameter(Mandatory)][string]$ArticleUrl,
+        [Parameter(Mandatory)][string]$TenantHost,
+        [Parameter(Mandatory)][hashtable]$ApiHeaders
+    )
+
+    $MediaFolderName = "${ArticleBaseName}_media"
+    $MediaFolder = Join-Path $ArticleDirectory $MediaFolderName
+    $BaseUri = [Uri]::new($ArticleUrl)
+    $Seen = @{}
+    $Status = [PSCustomObject]@{ Html = $Html; Downloaded = 0; Failed = 0; Warnings = [Collections.Generic.List[string]]::new() }
+    $TagPattern = '<img\b[^>]*>'
+    $Evaluator = [Text.RegularExpressions.MatchEvaluator]{
+        param($TagMatch)
+        $Tag = $TagMatch.Value
+        $SrcMatch = [regex]::Match($Tag, '(?i)\bsrc\s*=\s*(?<quote>["''])(?<value>.*?)\k<quote>')
+        if (-not $SrcMatch.Success) { return $Tag }
+        $RawSrc = [Net.WebUtility]::HtmlDecode($SrcMatch.Groups['value'].Value)
+        if ([string]::IsNullOrWhiteSpace($RawSrc)) { return $Tag }
+        try {
+            if ($Seen.ContainsKey($RawSrc)) { $LocalSrc = [string]$Seen[$RawSrc] }
+            else {
+                $Bytes = $null
+                if ($RawSrc -match '^data:image/(png|jpeg|gif|bmp);base64,(?<data>[A-Za-z0-9+/=\s]+)$') {
+                    $Bytes = [Convert]::FromBase64String($Matches['data'])
+                    if ($Bytes.Length -gt 16777216) { throw 'Embedded image exceeds 16 MB.' }
+                }
+                else {
+                    $ResolvedUri = $null
+                    if (-not [Uri]::TryCreate($BaseUri, $RawSrc, [ref]$ResolvedUri)) { throw 'Invalid image URL.' }
+                    $Bytes = Get-RemoteImageBytes -ImageUri $ResolvedUri -TenantHost $TenantHost -ApiHeaders $ApiHeaders
+                }
+                if (-not (Test-Path -LiteralPath $MediaFolder -PathType Container)) {
+                    New-Item -ItemType Directory -Path $MediaFolder -Force -ErrorAction Stop | Out-Null
+                }
+                $Number = $Seen.Count + 1
+                $ImageName = ('image-{0:000}.png' -f $Number)
+                $ImagePath = Join-Path $MediaFolder $ImageName
+                Save-ArticleImageAsPng -Bytes $Bytes -Path $ImagePath
+                $LocalSrc = "$MediaFolderName/$ImageName"
+                $Seen[$RawSrc] = $LocalSrc
+                $Status.Downloaded++
+            }
+            # Remove srcset so a browser cannot choose a remote URL instead of the local image.
+            $NoSrcSet = [regex]::Replace($Tag, '(?i)\s+srcset\s*=\s*(?:"[^"]*"|''[^'']*''|[^\s>]+)', '')
+            return $NoSrcSet.Replace($SrcMatch.Value, ('src="' + [Net.WebUtility]::HtmlEncode($LocalSrc) + '"'))
+        }
+        catch {
+            $Status.Failed++
+            $Status.Warnings.Add('Unable to localize image: ' + $_.Exception.Message)
+            return $Tag
+        }
+    }
+    $Status.Html = [regex]::Replace($Html, $TagPattern, $Evaluator, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    return $Status
+}
+
+function Add-DocumentZipText {
+    param([IO.Compression.ZipArchive]$Archive, [string]$Name, [string]$Value)
+    $Entry = $Archive.CreateEntry($Name, [IO.Compression.CompressionLevel]::Optimal)
+    $Writer = [IO.StreamWriter]::new($Entry.Open(), [Text.UTF8Encoding]::new($false))
+    try { $Writer.Write($Value) } finally { $Writer.Dispose() }
+}
+
+function Get-WordInlineImage {
+    param([IO.Compression.ZipArchive]$Archive, [string]$LocalPath, [int]$ImageNumber)
+    Add-Type -AssemblyName System.Drawing
+    $Picture = [Drawing.Image]::FromFile($LocalPath)
+    try {
+        $Cx = [Math]::Min([long]($Picture.Width * 9525), 5500000)
+        $Cy = [long][Math]::Max(1, [Math]::Round($Cx * $Picture.Height / $Picture.Width))
+        $ImageBytes = [IO.MemoryStream]::new()
+        try {
+            $Picture.Save($ImageBytes, [Drawing.Imaging.ImageFormat]::Png)
+            $Entry = $Archive.CreateEntry("word/media/image$ImageNumber.png", [IO.Compression.CompressionLevel]::Optimal)
+            $Stream = $Entry.Open()
+            try { $ImageBytes.WriteTo($Stream) } finally { $Stream.Dispose() }
+        }
+        finally { $ImageBytes.Dispose() }
+    }
+    finally { $Picture.Dispose() }
+    $Id = "rIdImage$ImageNumber"
+    $Xml = @'
+<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{0}" cy="{1}"/><wp:docPr id="{2}" name="Article image {2}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="image{2}.png"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{3}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{0}" cy="{1}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+'@ -f $Cx, $Cy, $ImageNumber, $Id
+    return $Xml
+}
+
+function Write-ArticleDocx {
+    param(
+        [Parameter(Mandatory)][string]$Html,
+        [Parameter(Mandatory)][string]$ArticleDirectory,
+        [Parameter(Mandatory)][string]$OutputPath
+    )
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $Archive = [IO.Compression.ZipFile]::Open($OutputPath, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $Relations = [Collections.Generic.List[string]]::new()
+        $Body = [Text.StringBuilder]::new()
+        $Para = [Text.StringBuilder]::new()
+        $ImageIndex = 0
+        $Heading = ''
+        $HtmlBodyMatch = [regex]::Match($Html, '(?is)<body\b[^>]*>(?<body>.*?)</body>')
+        $Content = if ($HtmlBodyMatch.Success) { $HtmlBodyMatch.Groups['body'].Value } else { $Html }
+        $Content = [regex]::Replace($Content, '(?is)<(script|style|iframe|object|form|svg)\b[^>]*>.*?</\1\s*>', '')
+        $Tokens = [regex]::Matches($Content, '(?s)<[^>]*>|[^<]+')
+        foreach ($TokenMatch in $Tokens) {
+            $Token = $TokenMatch.Value
+            if ($Token.StartsWith('<')) {
+                $TagMatch = [regex]::Match($Token, '^<\s*(?<closing>/)?\s*(?<name>[a-zA-Z0-9]+)')
+                if (-not $TagMatch.Success) { continue }
+                $TagName = $TagMatch.Groups['name'].Value.ToLowerInvariant()
+                $Closing = $TagMatch.Groups['closing'].Success
+                if ($TagName -eq 'img' -and -not $Closing) {
+                    $Source = [regex]::Match($Token, '(?i)\bsrc\s*=\s*(?<quote>["''])(?<value>.*?)\k<quote>')
+                    if ($Source.Success) {
+                        $ImageSrc = [Net.WebUtility]::HtmlDecode($Source.Groups['value'].Value).Replace('/', '\')
+                        if (-not [IO.Path]::IsPathRooted($ImageSrc) -and $ImageSrc -notmatch '^(https?:|data:)') {
+                            $LocalPath = [IO.Path]::GetFullPath((Join-Path $ArticleDirectory $ImageSrc))
+                            $Root = [IO.Path]::GetFullPath($ArticleDirectory).TrimEnd('\') + '\'
+                            if ($LocalPath.StartsWith($Root, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $LocalPath -PathType Leaf)) {
+                                try {
+                                    $ImageIndex++
+                                    $ImageRun = Get-WordInlineImage -Archive $Archive -LocalPath $LocalPath -ImageNumber $ImageIndex
+                                    $Relations.Add('<Relationship Id="rIdImage{0}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image{0}.png"/>' -f $ImageIndex)
+                                    [void]$Para.Append($ImageRun)
+                                }
+                                catch { $ImageIndex--; throw }
+                            }
+                        }
+                    }
+                }
+                elseif ($TagName -match '^h[1-6]$' -and -not $Closing) { $Heading = 'Heading' + $TagName.Substring(1) }
+                elseif ($TagName -eq 'br' -and -not $Closing) { [void]$Para.Append('<w:r><w:br/></w:r>') }
+                elseif ($TagName -eq 'li' -and -not $Closing) { [void]$Para.Append('<w:r><w:t xml:space="preserve">- </w:t></w:r>') }
+                elseif ($TagName -eq 'td' -and $Closing) { [void]$Para.Append('<w:r><w:t xml:space="preserve">  |  </w:t></w:r>') }
+                if ($Closing -and $TagName -match '^(p|div|h[1-6]|li|tr|blockquote)$' -and $Para.Length -gt 0) {
+                    $Style = if ($Heading -and $TagName -match '^h[1-6]$') { '<w:pPr><w:pStyle w:val="' + $Heading + '"/></w:pPr>' } else { '' }
+                    [void]$Body.Append('<w:p>' + $Style + $Para.ToString() + '</w:p>')
+                    [void]$Para.Clear()
+                    if ($TagName -match '^h[1-6]$') { $Heading = '' }
+                }
+            }
+            else {
+                $Text = [Net.WebUtility]::HtmlDecode($Token)
+                $Text = [regex]::Replace($Text, '\s+', ' ')
+                $Text = [regex]::Replace($Text, '[\x00-\x08\x0B\x0C\x0E-\x1F]', '')
+                if (-not [string]::IsNullOrWhiteSpace($Text)) {
+                    $Encoded = [Security.SecurityElement]::Escape($Text)
+                    [void]$Para.Append('<w:r><w:t xml:space="preserve">' + $Encoded + '</w:t></w:r>')
+                }
+            }
+        }
+        if ($Para.Length -gt 0) { [void]$Body.Append('<w:p>' + $Para.ToString() + '</w:p>') }
+        if ($Body.Length -eq 0) { [void]$Body.Append('<w:p/>') }
+
+        $DocumentXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body>' +
+            $Body.ToString() + '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>'
+        $Types = '<?xml version="1.0" encoding="UTF-8"?>' +
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'
+        $RootRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'
+        $DocRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + ($Relations -join '') + '</Relationships>'
+        Add-DocumentZipText -Archive $Archive -Name '[Content_Types].xml' -Value $Types
+        Add-DocumentZipText -Archive $Archive -Name '_rels/.rels' -Value $RootRels
+        Add-DocumentZipText -Archive $Archive -Name 'word/_rels/document.xml.rels' -Value $DocRels
+        Add-DocumentZipText -Archive $Archive -Name 'word/document.xml' -Value $DocumentXml
+    }
+    finally { $Archive.Dispose() }
+}
+
+function Find-PdfBrowser {
+    $Candidates = [Collections.Generic.List[string]]::new()
+    foreach ($EnvVar in @('ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA')) {
+        $BasePath = [Environment]::GetEnvironmentVariable($EnvVar)
+        if (-not [string]::IsNullOrWhiteSpace($BasePath)) {
+            $Candidates.Add((Join-Path $BasePath 'Microsoft\Edge\Application\msedge.exe'))
+            $Candidates.Add((Join-Path $BasePath 'Google\Chrome\Application\chrome.exe'))
+        }
+    }
+    foreach ($CommandName in @('msedge.exe','chrome.exe')) {
+        $Found = Get-Command $CommandName -ErrorAction SilentlyContinue
+        if ($Found) { $Candidates.Add([string]$Found.Source) }
+    }
+    foreach ($Candidate in $Candidates) {
+        if (Test-Path -LiteralPath $Candidate -PathType Leaf) { return $Candidate }
+    }
+    return $null
+}
+
+function Write-ArticlePdf {
+    param([Parameter(Mandatory)][string]$HtmlPath, [Parameter(Mandatory)][string]$PdfPath, [string]$BrowserPath)
+    if ([string]::IsNullOrWhiteSpace($BrowserPath)) { throw 'Neither Microsoft Edge nor Google Chrome was found.' }
+    $FileUrl = [Uri]::new([IO.Path]::GetFullPath($HtmlPath)).AbsoluteUri
+    $ProfileDirectory = Join-Path ([IO.Path]::GetTempPath()) ('fs-kb-pdf-' + [Guid]::NewGuid().ToString('N'))
+    try {
+        $Arguments = @(
+            '--headless=new', '--disable-gpu', '--disable-extensions', '--no-first-run',
+            '--disable-javascript', '--no-pdf-header-footer',
+            ('--user-data-dir="' + $ProfileDirectory + '"'),
+            ('--print-to-pdf="' + $PdfPath + '"'),
+            ('"' + $FileUrl + '"')
+        )
+        $Process = Start-Process -FilePath $BrowserPath -ArgumentList $Arguments -PassThru -Wait -WindowStyle Hidden -ErrorAction Stop
+        if (-not (Test-Path -LiteralPath $PdfPath -PathType Leaf)) { throw "Browser did not produce the PDF (exit code $($Process.ExitCode))." }
+        $FileStream = [IO.File]::OpenRead($PdfPath)
+        try {
+            $Header = New-Object byte[] 4
+            if ($FileStream.Read($Header,0,4) -ne 4 -or [Text.Encoding]::ASCII.GetString($Header) -ne '%PDF') {
+                throw 'Browser returned a file without a valid PDF header.'
+            }
+        }
+        finally { $FileStream.Dispose() }
+    }
+    finally { Remove-Item -LiteralPath $ProfileDirectory -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+function Export-FreshserviceKnowledgeBaseFromReport {
+    param(
+        [Parameter(Mandatory)]
+        $Configuration,
+
+        [Parameter(Mandatory)]
+        $ProgressWindow
+    )
+
+    $PerPage = 100
+    $SelectedFormats = @($Configuration.OutputFormats)
+    if ($SelectedFormats.Count -eq 0) { $SelectedFormats = @('HTML', 'JSON') }
+    $PdfBrowser = if ('PDF' -in $SelectedFormats) { Find-PdfBrowser } else { $null }
+    $Timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $ExportFolderName = "Freshservice-KB-Report-Export-$Timestamp"
+    $ExportRoot = Join-Path -Path $Configuration.ExportPath -ChildPath $ExportFolderName
+    New-Item -ItemType Directory -Path $ExportRoot -Force | Out-Null
+
+    $script:CurrentExportRoot = $ExportRoot
+    $LogPath = Join-Path -Path $ExportRoot -ChildPath 'export.log'
+    Set-Content -LiteralPath $LogPath -Value 'Freshservice Knowledge Base export from reporting' -Encoding UTF8
+
+    $CredentialsText = '{0}:{1}' -f $Configuration.ApiKey, $Configuration.BasicPassword
+    $BasicAuthValue = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($CredentialsText))
+    $Headers = @{
+        Authorization = "Basic $BasicAuthValue"
+        Accept        = 'application/json'
+    }
+
+    $ApiBase = "https://$($Configuration.Domain)/api/v2/solutions"
+    Add-ExportLog -LogPath $LogPath -Message "Export started from $ApiBase"
+    if ($Configuration.SourceMode -eq 'Automatic') {
+        # Never log the Analytics URL: it may contain an access token.
+        Add-ExportLog -LogPath $LogPath -Message 'Source: latest Analytics Data Export via API URL.'
+        $Configuration.SourceFile = Get-AutomaticReportSource -Configuration $Configuration -Headers $Headers `
+            -ExportRoot $ExportRoot -ProgressWindow $ProgressWindow
+    }
+    else {
+        Add-ExportLog -LogPath $LogPath -Message "Source: local reporting file $($Configuration.SourceFile)"
+    }
+
+    $ExportErrors = New-Object 'System.Collections.Generic.List[object]'
+    $ArticleResults = New-Object 'System.Collections.Generic.List[object]'
+    $CompleteArticles = New-Object 'System.Collections.Generic.List[object]'
+
+    Update-ProgressWindow -ProgressWindow $ProgressWindow -Message 'Reading reporting file...'
+    $SourceRows = @(Read-SourceRows -Path $Configuration.SourceFile)
+
+    if ($SourceRows.Count -eq 0) {
+        throw 'The reporting file contains no data rows.'
+    }
+
+    $HeaderMap = Get-HeaderMap -Rows $SourceRows
+    $SourceArticles = @(Get-DeduplicatedSourceArticles -Rows $SourceRows -HeaderMap $HeaderMap -Errors $ExportErrors)
+
+    if ($SourceArticles.Count -eq 0) {
+        throw "No valid article IDs were found in the reporting file."
+    }
+
+    Add-ExportLog -LogPath $LogPath -Message "Source rows: $($SourceRows.Count). Unique articles after deduplication: $($SourceArticles.Count)."
+
+    $SourceCleanCsvPath = Join-Path -Path $ExportRoot -ChildPath 'source-deduplicated.csv'
+    $SourceArticles | Export-Csv -LiteralPath $SourceCleanCsvPath -Delimiter ';' -NoTypeInformation -Encoding UTF8
+
+    Update-ProgressWindow -ProgressWindow $ProgressWindow -Message 'Retrieving Freshservice categories...'
+    $Categories = @(
+        Get-FreshservicePagedCollection `
+            -BaseUri "$ApiBase/categories" `
+            -CollectionProperty 'categories' `
+            -Headers $Headers `
+            -PerPage $PerPage `
+            -ProgressWindow $ProgressWindow
+    )
+
+    Update-ProgressWindow -ProgressWindow $ProgressWindow -Message 'Retrieving all Freshservice folders...'
+    $Folders = @(
+        Get-FreshservicePagedCollection `
+            -BaseUri "$ApiBase/folders" `
+            -CollectionProperty 'folders' `
+            -Headers $Headers `
+            -PerPage $PerPage `
+            -ProgressWindow $ProgressWindow
+    )
+
+    Add-ExportLog -LogPath $LogPath -Message "Categories retrieved: $($Categories.Count). Folders retrieved: $($Folders.Count)."
+
+    Write-JsonFile -Data $Categories -Path (Join-Path -Path $ExportRoot -ChildPath 'categories.json')
+    Write-JsonFile -Data $Folders -Path (Join-Path -Path $ExportRoot -ChildPath 'folders.json')
+
+    $CategoryById = @{}
+    foreach ($Category in $Categories) {
+        $CategoryId = Get-PropertyValue -Object $Category -PropertyName 'id'
+
+        if ($null -ne $CategoryId) {
+            $CategoryById[[string]$CategoryId] = $Category
+        }
+    }
+
+    $FolderById = @{}
+    foreach ($Folder in $Folders) {
+        $FolderId = Get-PropertyValue -Object $Folder -PropertyName 'id'
+
+        if ($null -ne $FolderId) {
+            $FolderById[[string]$FolderId] = $Folder
+        }
+    }
+
+    $ArticlesRoot = Join-Path -Path $ExportRoot -ChildPath 'Articles'
+    New-Item -ItemType Directory -Path $ArticlesRoot -Force | Out-Null
+
+    $ArticleNumber = 0
+
+    foreach ($SourceArticle in $SourceArticles) {
+        $ArticleNumber++
+        $ArticleId = $SourceArticle.ArticleId
+        $FreshserviceLink = "https://$($Configuration.Domain)/a/solutions/articles/$ArticleId"
+
+        Update-ProgressWindow `
+            -ProgressWindow $ProgressWindow `
+            -Message "Article $ArticleNumber/$($SourceArticles.Count)`r`nID : $ArticleId - $($SourceArticle.Title)"
+
+        try {
+            $DetailResponse = Invoke-FreshserviceGet -Uri "$ApiBase/articles/$ArticleId" -Headers $Headers
+            $Article = Get-ArticleObject -Response $DetailResponse
+        }
+        catch {
+            $ErrorMessage = $_.Exception.Message
+            $ExportErrors.Add(
+                [PSCustomObject]@{
+                    Level      = 'ArticleApi'
+                    SourceRow  = $null
+                    ArticleId  = $ArticleId
+                    Error      = $ErrorMessage
+                }
+            )
+
+            Add-ExportLog -LogPath $LogPath -Level 'ERROR' -Message "Failed to retrieve article ${ArticleId}: $ErrorMessage"
+
+            $ArticleResults.Add(
+                [PSCustomObject]@{
+                    ID                = $ArticleId
+                    FreshserviceLink  = $FreshserviceLink
+                    Title             = $SourceArticle.Title
+                    Type              = $SourceArticle.Type
+                    Status            = $SourceArticle.Status
+                    Author            = $SourceArticle.Author
+                    CategoryId        = $null
+                    Category          = $SourceArticle.Category
+                    FolderId          = $null
+                    Folder            = $SourceArticle.Folder
+                    FolderPath        = $SourceArticle.Folder
+                    WorkspaceId       = $null
+                    CreatedDate       = $SourceArticle.CreatedDate
+                    ModifiedDate      = $SourceArticle.ModifiedDate
+                    ReviewDate        = $SourceArticle.ReviewDate
+                    ApiResult         = 'Error'
+                    FileResult        = 'NotAttempted'
+                    HtmlResult        = 'NotAttempted'
+                    JsonResult        = 'NotAttempted'
+                    DocxResult        = 'NotAttempted'
+                    PdfResult         = 'NotAttempted'
+                    ImageDownloaded   = 0
+                    ImageFailed       = 0
+                    ApiStatusCode     = Get-HttpStatusCode -Exception $_.Exception
+                    ApiTitle          = $null
+                    ApiStatus         = $null
+                    ApiArticleType    = $null
+                    ApiCreatedAt      = $null
+                    ApiUpdatedAt      = $null
+                    ApiModifiedAt     = $null
+                    SourceRowCount    = $SourceArticle.SourceRowCount
+                    ViewedByNames     = $SourceArticle.ViewedByNames
+                    HtmlFile          = $null
+                    JsonFile          = $null
+                    DocxFile          = $null
+                    PdfFile           = $null
+                    Error             = $ErrorMessage
+                }
+            )
+
+            continue
+        }
+
+        $ApiArticleId = Get-PropertyValue -Object $Article -PropertyName 'id'
+        if ($null -eq $ApiArticleId) {
+            $ApiArticleId = $ArticleId
+        }
+
+        $FolderId = Get-PropertyValue -Object $Article -PropertyName 'folder_id'
+
+        if ($null -eq $FolderId) {
+            $MatchedFolder = Find-FolderFromSourceNames `
+                -SourceCategory $SourceArticle.Category `
+                -SourceFolder $SourceArticle.Folder `
+                -Folders $Folders `
+                -CategoryById $CategoryById
+
+            if ($null -ne $MatchedFolder) {
+                $FolderId = Get-PropertyValue -Object $MatchedFolder -PropertyName 'id'
+            }
+        }
+
+        $Hierarchy = Get-FolderHierarchyInfo `
+            -FolderId $FolderId `
+            -FolderById $FolderById `
+            -CategoryById $CategoryById
+
+        $CategoryName = $Hierarchy.CategoryName
+        if ([string]::IsNullOrWhiteSpace($CategoryName)) {
+            $CategoryName = $SourceArticle.Category
+        }
+        if ([string]::IsNullOrWhiteSpace($CategoryName)) {
+            $CategoryName = 'Uncategorized'
+        }
+
+        $FolderName = $Hierarchy.FolderName
+        if ([string]::IsNullOrWhiteSpace($FolderName)) {
+            $FolderName = $SourceArticle.Folder
+        }
+        if ([string]::IsNullOrWhiteSpace($FolderName)) {
+            $FolderName = 'Unassigned folder'
+        }
+
+        $FolderPath = $Hierarchy.FolderPath
+        if ([string]::IsNullOrWhiteSpace($FolderPath)) {
+            $FolderPath = $FolderName
+        }
+
+        $CategoryIdText = if ($null -eq $Hierarchy.CategoryId) { 'NoCategoryId' } else { [string]$Hierarchy.CategoryId }
+        $FolderIdText = if ($null -eq $FolderId) { 'NoFolderId' } else { [string]$FolderId }
+        $SafeCategoryName = ConvertTo-SafeFileName -Name $CategoryName -MaxLength 42
+        $SafeFolderName = ConvertTo-SafeFileName -Name $FolderName -MaxLength 42
+
+        $CategoryDirectory = Join-Path -Path $ArticlesRoot -ChildPath ("{0}_{1}" -f $CategoryIdText, $SafeCategoryName)
+        $FolderDirectory = Join-Path -Path $CategoryDirectory -ChildPath ("{0}_{1}" -f $FolderIdText, $SafeFolderName)
+        New-Item -ItemType Directory -Path $FolderDirectory -Force | Out-Null
+
+        $ApiTitle = [string](Get-PropertyValue -Object $Article -PropertyName 'title')
+        $FinalTitle = if ([string]::IsNullOrWhiteSpace($ApiTitle)) { $SourceArticle.Title } else { $ApiTitle }
+        if ([string]::IsNullOrWhiteSpace($FinalTitle)) {
+            $FinalTitle = "Article-$ArticleId"
+        }
+
+        $FileBaseName = Get-PathSafeFileBaseName `
+            -ParentPath $FolderDirectory `
+            -Id $ArticleId `
+            -Title $FinalTitle `
+            -PreferredTitleLength 48 `
+            -MaximumFullPathLength 240
+
+        $JsonPath = Join-Path -Path $FolderDirectory -ChildPath "$FileBaseName.json"
+        $HtmlPath = Join-Path -Path $FolderDirectory -ChildPath "$FileBaseName.html"
+        $DocxPath = Join-Path -Path $FolderDirectory -ChildPath "$FileBaseName.docx"
+        $PdfPath = Join-Path -Path $FolderDirectory -ChildPath "$FileBaseName.pdf"
+        $FormatStatus = @{ HTML = 'NotSelected'; JSON = 'NotSelected'; DOCX = 'NotSelected'; PDF = 'NotSelected' }
+        $OutputErrors = [Collections.Generic.List[string]]::new()
+        $MediaDownloaded = 0
+        $MediaFailed = 0
+
+        foreach ($Format in $SelectedFormats) { $FormatStatus[$Format] = 'Pending' }
+        if ('JSON' -in $SelectedFormats) {
+            try {
+                Write-JsonFile -Data $Article -Path $JsonPath
+                $FormatStatus.JSON = 'Success'
+            }
+            catch {
+                $FormatStatus.JSON = 'Error'
+                $OutputErrors.Add('JSON: ' + $_.Exception.Message)
+            }
+        }
+
+        $HtmlDocument = $null
+        if (@($SelectedFormats | Where-Object { $_ -in @('HTML','DOCX','PDF') }).Count -gt 0) {
+            try {
+                $HtmlDocument = New-ArticleHtmlDocument `
+                    -Article $Article `
+                    -SourceArticle $SourceArticle `
+                    -CategoryName $CategoryName `
+                    -FolderName $FolderName `
+                    -FolderPath $FolderPath `
+                    -FreshserviceLink $FreshserviceLink
+
+                if ($Configuration.DownloadImages) {
+                    $MediaResult = Save-ArticleMedia -Html $HtmlDocument `
+                        -ArticleDirectory $FolderDirectory -ArticleBaseName ([string]$ArticleId) `
+                        -ArticleUrl $FreshserviceLink -TenantHost $Configuration.Domain -ApiHeaders $Headers
+                    $HtmlDocument = [string]$MediaResult.Html
+                    $MediaDownloaded = [int]$MediaResult.Downloaded
+                    $MediaFailed = [int]$MediaResult.Failed
+                    foreach ($Warning in $MediaResult.Warnings) {
+                        $ExportErrors.Add([PSCustomObject]@{ Level = 'ArticleMedia'; SourceRow = $null; ArticleId = $ArticleId; Error = $Warning })
+                        Add-ExportLog -LogPath $LogPath -Level 'WARNING' -Message "Article ${ArticleId}: $Warning"
+                    }
+                }
+            }
+            catch {
+                $OutputErrors.Add('HTML preparation: ' + $_.Exception.Message)
+                foreach ($Format in @('HTML','DOCX','PDF')) {
+                    if ($FormatStatus[$Format] -eq 'Pending') { $FormatStatus[$Format] = 'Error' }
+                }
+            }
+        }
+
+        if ($null -ne $HtmlDocument) {
+            if ('HTML' -in $SelectedFormats) {
+                try {
+                    Set-Content -LiteralPath $HtmlPath -Value $HtmlDocument -Encoding UTF8 -ErrorAction Stop
+                    $FormatStatus.HTML = 'Success'
+                }
+                catch {
+                    $FormatStatus.HTML = 'Error'
+                    $OutputErrors.Add('HTML: ' + $_.Exception.Message)
+                }
+            }
+            if ('DOCX' -in $SelectedFormats) {
+                try {
+                    Write-ArticleDocx -Html $HtmlDocument -ArticleDirectory $FolderDirectory -OutputPath $DocxPath
+                    $FormatStatus.DOCX = 'Success'
+                }
+                catch {
+                    $FormatStatus.DOCX = 'Error'
+                    $OutputErrors.Add('Word: ' + $_.Exception.Message)
+                    Remove-Item -LiteralPath $DocxPath -Force -ErrorAction SilentlyContinue
+                }
+            }
+            if ('PDF' -in $SelectedFormats) {
+                $PrintHtmlPath = Join-Path $FolderDirectory ("${ArticleId}.print.html")
+                try {
+                    Set-Content -LiteralPath $PrintHtmlPath -Value $HtmlDocument -Encoding UTF8 -ErrorAction Stop
+                    Write-ArticlePdf -HtmlPath $PrintHtmlPath -PdfPath $PdfPath -BrowserPath $PdfBrowser
+                    $FormatStatus.PDF = 'Success'
+                }
+                catch {
+                    $FormatStatus.PDF = 'Error'
+                    $OutputErrors.Add('PDF: ' + $_.Exception.Message)
+                    Remove-Item -LiteralPath $PdfPath -Force -ErrorAction SilentlyContinue
+                }
+                finally { Remove-Item -LiteralPath $PrintHtmlPath -Force -ErrorAction SilentlyContinue }
+            }
+        }
+
+        foreach ($OutputError in $OutputErrors) {
+            $ExportErrors.Add([PSCustomObject]@{ Level = 'ArticleFile'; SourceRow = $null; ArticleId = $ArticleId; Error = $OutputError })
+            Add-ExportLog -LogPath $LogPath -Level 'ERROR' -Message "Article ${ArticleId}: $OutputError"
+        }
+        $FileWriteError = if ($OutputErrors.Count -gt 0) { $OutputErrors -join ' | ' } else { $null }
+        $FileResult = if ($null -eq $FileWriteError) { 'Success' } else { 'Error' }
+
+        $CompleteArticles.Add(
+            [PSCustomObject]@{
+                source       = $SourceArticle
+                category_id  = $Hierarchy.CategoryId
+                category     = $CategoryName
+                folder_id    = $FolderId
+                folder       = $FolderName
+                folder_path  = $FolderPath
+                article      = $Article
+            }
+        )
+
+        $ArticleResults.Add(
+            [PSCustomObject]@{
+                ID                = $ArticleId
+                FreshserviceLink  = $FreshserviceLink
+                Title             = $FinalTitle
+                Type              = $SourceArticle.Type
+                Status            = $SourceArticle.Status
+                Author            = $SourceArticle.Author
+                CategoryId        = $Hierarchy.CategoryId
+                Category          = $CategoryName
+                FolderId          = $FolderId
+                Folder            = $FolderName
+                FolderPath        = $FolderPath
+                WorkspaceId       = Get-PropertyValue -Object $Article -PropertyName 'workspace_id'
+                CreatedDate       = $SourceArticle.CreatedDate
+                ModifiedDate      = $SourceArticle.ModifiedDate
+                ReviewDate        = $SourceArticle.ReviewDate
+                ApiResult         = 'Success'
+                FileResult        = $FileResult
+                HtmlResult        = $FormatStatus.HTML
+                JsonResult        = $FormatStatus.JSON
+                DocxResult        = $FormatStatus.DOCX
+                PdfResult         = $FormatStatus.PDF
+                ImageDownloaded   = $MediaDownloaded
+                ImageFailed       = $MediaFailed
+                ApiStatusCode     = 200
+                ApiTitle          = $ApiTitle
+                ApiStatus         = Get-PropertyValue -Object $Article -PropertyName 'status'
+                ApiArticleType    = Get-PropertyValue -Object $Article -PropertyName 'article_type'
+                ApiCreatedAt      = Get-PropertyValue -Object $Article -PropertyName 'created_at'
+                ApiUpdatedAt      = Get-PropertyValue -Object $Article -PropertyName 'updated_at'
+                ApiModifiedAt     = Get-PropertyValue -Object $Article -PropertyName 'modified_at'
+                SourceRowCount    = $SourceArticle.SourceRowCount
+                ViewedByNames     = $SourceArticle.ViewedByNames
+                HtmlFile          = if ($FormatStatus.HTML -eq 'Success') { Get-RelativeExportPath -RootPath $ExportRoot -FullPath $HtmlPath } else { $null }
+                JsonFile          = if ($FormatStatus.JSON -eq 'Success') { Get-RelativeExportPath -RootPath $ExportRoot -FullPath $JsonPath } else { $null }
+                DocxFile          = if ($FormatStatus.DOCX -eq 'Success') { Get-RelativeExportPath -RootPath $ExportRoot -FullPath $DocxPath } else { $null }
+                PdfFile           = if ($FormatStatus.PDF -eq 'Success') { Get-RelativeExportPath -RootPath $ExportRoot -FullPath $PdfPath } else { $null }
+                Error             = $FileWriteError
+            }
+        )
+
+        Start-Sleep -Milliseconds 80
+    }
+
+    Update-ProgressWindow -ProgressWindow $ProgressWindow -Message 'Creating consolidated inventories...'
+
+    $CleanCsvPath = Join-Path -Path $ExportRoot -ChildPath 'articles-clean.csv'
+    $CleanXlsxPath = Join-Path -Path $ExportRoot -ChildPath 'articles-clean.xlsx'
+    $CompleteJsonPath = Join-Path -Path $ExportRoot -ChildPath 'articles-complete.json'
+    $ErrorsPath = Join-Path -Path $ExportRoot -ChildPath 'export-errors.csv'
+
+    $ArticleResults.ToArray() | Export-Csv -LiteralPath $CleanCsvPath -Delimiter ';' -NoTypeInformation -Encoding UTF8
+    Write-JsonFile -Data $CompleteArticles.ToArray() -Path $CompleteJsonPath
+
+    $XlsxCreated = Export-ObjectsToXlsx -Rows $ArticleResults.ToArray() -Path $CleanXlsxPath -WorksheetName 'Articles clean'
+    if (-not $XlsxCreated) {
+        Add-ExportLog -LogPath $LogPath -Level 'WARNING' -Message "articles-clean.xlsx was not created because Microsoft Excel was unavailable. The CSV inventory is available."
+    }
+
+    if ($ExportErrors.Count -gt 0) {
+        $ExportErrors.ToArray() | Export-Csv -LiteralPath $ErrorsPath -Delimiter ';' -NoTypeInformation -Encoding UTF8
+    }
+
+    $SuccessCount = @($ArticleResults | Where-Object { $_.ApiResult -eq 'Success' }).Count
+    $FailureCount = @($ArticleResults | Where-Object { $_.ApiResult -eq 'Error' }).Count
+    $FileSuccessCount = @($ArticleResults | Where-Object { $_.FileResult -eq 'Success' }).Count
+    $FileFailureCount = @($ArticleResults | Where-Object { $_.FileResult -eq 'Error' }).Count
+
+    $HtmlSaved = @($ArticleResults | Where-Object { $_.HtmlResult -eq 'Success' }).Count
+    $JsonSaved = @($ArticleResults | Where-Object { $_.JsonResult -eq 'Success' }).Count
+    $DocxSaved = @($ArticleResults | Where-Object { $_.DocxResult -eq 'Success' }).Count
+    $PdfSaved = @($ArticleResults | Where-Object { $_.PdfResult -eq 'Success' }).Count
+    $ImagesSaved = ($ArticleResults | Measure-Object -Property ImageDownloaded -Sum).Sum
+    $ImagesFailed = ($ArticleResults | Measure-Object -Property ImageFailed -Sum).Sum
+
+    Add-ExportLog -LogPath $LogPath -Message "Export completed. Source IDs: $($SourceArticles.Count), API reads: $SuccessCount, HTML: $HtmlSaved, JSON: $JsonSaved, DOCX: $DocxSaved, PDF: $PdfSaved, images saved: $ImagesSaved, images failed: $ImagesFailed, errors: $($ExportErrors.Count)."
+
+    $Configuration.ApiKey = $null
+    $Configuration.BasicPassword = $null
+    $CredentialsText = $null
+    $BasicAuthValue = $null
+    $Headers = $null
+
+    return [PSCustomObject]@{
+        ExportRoot       = $ExportRoot
+        SourceRowCount   = $SourceRows.Count
+        UniqueIdCount    = $SourceArticles.Count
+        CategoryCount    = $Categories.Count
+        FolderCount      = $Folders.Count
+        SuccessCount     = $SuccessCount
+        FailureCount     = $FailureCount
+        FileSuccessCount = $FileSuccessCount
+        FileFailureCount = $FileFailureCount
+        HtmlSaved        = $HtmlSaved
+        JsonSaved        = $JsonSaved
+        DocxSaved        = $DocxSaved
+        PdfSaved         = $PdfSaved
+        ImagesSaved      = $ImagesSaved
+        ImagesFailed     = $ImagesFailed
+        SelectedFormats  = $SelectedFormats
+        ErrorCount       = $ExportErrors.Count
+        XlsxCreated      = $XlsxCreated
+    }
+}
+
+# -----------------------------------------------------------------------------
+# Execution
+# -----------------------------------------------------------------------------
+
+$Configuration = $null
+$ProgressWindow = $null
+
+try {
+    $Configuration = Get-ExportConfiguration
+
+    if ($null -eq $Configuration) {
+        exit 0
+    }
+
+    # Saving preferences is optional. Never attempt it if the checkbox is cleared.
+    # Failed storage or encryption must never block article extraction.
+    if ($Configuration.RememberConfiguration) {
+        try {
+            $SaveWarnings = @(Save-FreshserviceSettings -Configuration $Configuration)
+            if ($SaveWarnings.Count -gt 0) {
+                Show-WarningMessage -Title 'Some preferences were not saved' -Message ((@($SaveWarnings) -join "`r`n") + "`r`n`r`nThe export can continue without saving these preferences.")
+            }
+        }
+        catch {
+            Show-WarningMessage -Title 'Preferences not saved' -Message ("Unable to save preferences:`r`n" + $_.Exception.Message + "`r`n`r`nThe export can continue.")
+        }
+    }
+    else {
+        try { Clear-FreshserviceSettings }
+        catch {
+            Show-WarningMessage -Title 'Previous preferences not removed' -Message ("Unable to remove previous preferences:`r`n" + $_.Exception.Message + "`r`n`r`nThe export can continue.")
+        }
+    }
+
+    $ProgressWindow = New-ProgressWindow
+    $Result = Export-FreshserviceKnowledgeBaseFromReport `
+        -Configuration $Configuration `
+        -ProgressWindow $ProgressWindow
+
+    Close-ProgressWindow -ProgressWindow $ProgressWindow
+    $ProgressWindow = $null
+
+    $XlsxMessage = if ($Result.XlsxCreated) {
+        'The CSV and XLSX inventories were generated.'
+    }
+    else {
+        "The CSV inventory was generated. The XLSX file could not be created because Microsoft Excel was unavailable."
+    }
+
+    if ($Result.FailureCount -eq 0 -and $Result.ErrorCount -eq 0) {
+        $Message = @"
+Export completed successfully.
+
+Reporting rows: $($Result.SourceRowCount)
+Unique IDs: $($Result.UniqueIdCount)
+Categories: $($Result.CategoryCount)
+Folders: $($Result.FolderCount)
+Successful API reads: $($Result.SuccessCount)
+Saved HTML: $($Result.HtmlSaved)
+Saved JSON: $($Result.JsonSaved)
+Saved Word (DOCX): $($Result.DocxSaved)
+Saved PDF: $($Result.PdfSaved)
+Images downloaded: $($Result.ImagesSaved)
+Images not downloaded: $($Result.ImagesFailed)
+
+$XlsxMessage
+
+Folder:
+$($Result.ExportRoot)
+"@
+
+        Show-InformationMessage -Message $Message -Title 'Freshservice export completed'
+    }
+    else {
+        $Message = @"
+Export completed with warnings.
+
+Reporting rows: $($Result.SourceRowCount)
+Unique IDs: $($Result.UniqueIdCount)
+Categories: $($Result.CategoryCount)
+Folders: $($Result.FolderCount)
+Successful API reads: $($Result.SuccessCount)
+Failed API reads: $($Result.FailureCount)
+Saved HTML: $($Result.HtmlSaved)
+Saved JSON: $($Result.JsonSaved)
+Saved Word (DOCX): $($Result.DocxSaved)
+Saved PDF: $($Result.PdfSaved)
+Images downloaded: $($Result.ImagesSaved)
+Images not downloaded: $($Result.ImagesFailed)
+Failed article file writes: $($Result.FileFailureCount)
+Logged errors: $($Result.ErrorCount)
+
+$XlsxMessage
+
+Folder:
+$($Result.ExportRoot)
+
+Details are available in export-errors.csv and export.log.
+"@
+
+        Show-WarningMessage -Message $Message -Title 'Freshservice export completed with warnings'
+    }
+
+    if ($Configuration.OpenFolder -and (Test-Path -LiteralPath $Result.ExportRoot -PathType Container)) {
+        Start-Process -FilePath $Result.ExportRoot
+    }
+}
+catch {
+    Close-ProgressWindow -ProgressWindow $ProgressWindow
+    $ProgressWindow = $null
+
+    $ErrorMessage = "The export failed.`r`n`r`n$($_.Exception.Message)"
+
+    if (
+        -not [string]::IsNullOrWhiteSpace([string]$script:CurrentExportRoot) -and
+        (Test-Path -LiteralPath $script:CurrentExportRoot -PathType Container)
+    ) {
+        $ErrorMessage += "`r`n`r`nPartial files and execution logs are available in:`r`n$script:CurrentExportRoot"
+    }
+
+    Show-ErrorMessage -Message $ErrorMessage
+    exit 1
+}
+finally {
+    if ($null -ne $Configuration) {
+        try {
+            $Configuration.ApiKey = $null
+            $Configuration.BasicPassword = $null
+        }
+        catch {
+            # No further processing is required.
+        }
+    }
+
+    [GC]::Collect()
+}
+ -and $Mime -notin @('application/octet-stream', 'binary/octet-stream')) {
                         throw "Unsupported image content type: $Mime"
                     }
                     $Length = $Response.Content.Headers.ContentLength
