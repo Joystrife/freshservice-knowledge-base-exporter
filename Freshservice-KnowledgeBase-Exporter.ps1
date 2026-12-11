@@ -2456,10 +2456,10 @@ using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
 
 public static class FsKbTransferNative {
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true, ExactSpelling=true)]
     private static extern SafeFileHandle CreateFileW(string path, uint access, uint share,
         IntPtr security, uint creation, uint flags, IntPtr template);
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true, ExactSpelling=true)]
     private static extern uint GetFileAttributesW(string path);
     public static string Extended(string path) {
         if (path.StartsWith(@"\\?\")) return path;
@@ -2488,7 +2488,8 @@ public static class FsKbTransferNative {
 
 function New-ExportStagingSession {
     param([Parameter(Mandatory)][string]$DestinationParent)
-    $Parent = [IO.Path]::GetFullPath($DestinationParent)
+    $Parent = [IO.Path]::GetFullPath($DestinationParent).TrimEnd([char[]]'\/')
+    if ($Parent -match '^[A-Za-z]:$') { $Parent += '\' }
     if (-not (Test-Path -LiteralPath $Parent -PathType Container)) {
         throw 'The selected export destination does not exist.'
     }
@@ -2572,6 +2573,7 @@ function New-ExportTransferManifest {
         }
     )
     if ($Batches.Count -eq 0) { throw 'No generated files were found for transfer.' }
+    if ([FsKbTransferNative]::Exists($Staging.FinalRoot)) { throw 'The final export directory already exists. No files have been transferred.' }
     $Manifest = [PSCustomObject]@{ Version = 1; Destination = $Staging.FinalRoot; Batches = $Batches }
     # Publish a complete manifest atomically before any source can be removed.
     $Partial = $Staging.Manifest + '.partial'
@@ -2613,11 +2615,19 @@ function Complete-ExportTransfer {
     }
     $Log = Join-Path $Session 'transfer.log'
     $script:CurrentExportRoot = $Session
+    # Prevent a second process from using the same recovery session.
+    $Lock = [IO.File]::Open((Join-Path $Session 'transfer.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
     $Count = 0
     $BatchNumber = 0
     # Resume is deliberately limited to the exporter-owned staging session.
     # No /MOVE, /MIR or /PURGE: do not delete any destination file.
     if (Test-Path -LiteralPath $Root -PathType Container) {
+        foreach ($Item in @((Get-Item -LiteralPath $Root -Force)) + @(Get-ChildItem -LiteralPath $Root -Recurse -Force)) {
+            if ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'Unexpected reparse point in the staging directory.'
+            }
+        }
         Invoke-ExportRobocopy -Source $Root -Destination $FinalRoot -FileArguments @('/E','/XF','*') -Log $Log
     }
     foreach ($Batch in @($Manifest.Batches)) {
@@ -2680,6 +2690,8 @@ function Complete-ExportTransfer {
     if ([FsKbTransferNative]::Hash($Receipt) -ne [FsKbTransferNative]::Hash($FinalRoot + '\transfer-receipt.txt')) {
         throw 'Transfer receipt verification failed.'
     }
+    }
+    finally { $Lock.Dispose() }
     $script:CurrentExportRoot = $FinalRoot
     # Verified files now reside in the destination. Remove only our session.
     Remove-Item -LiteralPath $Session -Recurse -Force -ErrorAction Stop
@@ -2927,8 +2939,13 @@ function Export-FreshserviceKnowledgeBaseFromReport {
             $FinalTitle = "Article-$ArticleId"
         }
 
+        # Continue limiting final document names where possible, even when
+        # the staging path is much shorter than the selected destination.
+        $RelativeFolder = Get-RelativeExportPath -RootPath $ExportRoot -FullPath $FolderDirectory
+        $FinalFolderDirectory = $Staging.FinalRoot.TrimEnd('\') + '\' + $RelativeFolder
+        $NameBudgetDirectory = if ($FinalFolderDirectory.Length -gt $FolderDirectory.Length) { $FinalFolderDirectory } else { $FolderDirectory }
         $FileBaseName = Get-PathSafeFileBaseName `
-            -ParentPath $FolderDirectory `
+            -ParentPath $NameBudgetDirectory `
             -Id $ArticleId `
             -Title $FinalTitle `
             -PreferredTitleLength 48 `
