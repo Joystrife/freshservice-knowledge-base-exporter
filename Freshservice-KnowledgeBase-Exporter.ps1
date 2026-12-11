@@ -2648,6 +2648,12 @@ function Complete-ExportTransfer {
             foreach ($Entry in @($Batch.Files)) {
                 $SourceFile = Get-TransferFilePath -Root $Root -Relative $Entry.Relative
                 $DestinationFile = Get-TransferFilePath -Root $FinalRoot -Relative $Entry.Relative
+                # Validate any remaining source before copying, so a changed
+                # staged file cannot overwrite a previously verified target.
+                if ((Test-Path -LiteralPath $SourceFile -PathType Leaf) -and
+                    [FsKbTransferNative]::Hash($SourceFile) -ne $Entry.SHA256) {
+                    throw "A staged file changed after manifest creation: $($Entry.Relative)"
+                }
                 if ([FsKbTransferNative]::Exists($DestinationFile) -and
                     [FsKbTransferNative]::Hash($DestinationFile) -eq $Entry.SHA256) { continue }
                 if (-not (Test-Path -LiteralPath $SourceFile -PathType Leaf)) {
