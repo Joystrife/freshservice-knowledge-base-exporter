@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-# Freshservice KB Export v3.5.0-preview: automatic Analytics inventory and SecureString-protected preferences
+# Freshservice KB Export v3.5.0-preview.1: automatic Analytics inventory and SecureString-protected preferences
 
 [CmdletBinding()]
 param()
@@ -137,6 +137,20 @@ function Unprotect-SettingString {
         }
         if ($null -ne $SecureValue) { $SecureValue.Dispose() }
     }
+}
+
+# Read an optional preference without throwing under Set-StrictMode.
+# Older settings files may not contain options added in newer releases.
+function Get-OptionalSettingValue {
+    param(
+        [AllowNull()][object]$Settings,
+        [Parameter(Mandatory)][string]$Name
+    )
+
+    if ($null -eq $Settings) { return $null }
+    $Property = $Settings.PSObject.Properties[$Name]
+    if ($null -eq $Property) { return $null }
+    return $Property.Value
 }
 
 function Read-FreshserviceSettings {
@@ -319,7 +333,7 @@ namespace FreshserviceFolderPicker {
 function Get-ExportConfiguration {
     $Settings = Read-FreshserviceSettings
     $Form = New-Object System.Windows.Forms.Form
-    $Form.Text = 'Freshservice - Knowledge Base Export v3.5.0-preview'
+    $Form.Text = 'Freshservice - Knowledge Base Export v3.5.0-preview.1'
     $Form.Size = New-Object System.Drawing.Size(790, 780)
     $Form.StartPosition = 'CenterScreen'
     $Form.FormBorderStyle = 'FixedDialog'
@@ -503,6 +517,12 @@ function Get-ExportConfiguration {
 
     $FormatCheckBoxes = @{}
     $FormatNames = @('HTML', 'JSON', 'DOCX', 'PDF')
+    # v3.4.x settings contain neither OutputFormats nor DownloadImages.
+    # Preserve the previous default (HTML + JSON) when those fields are absent.
+    $SavedFormats = @(
+        Get-OptionalSettingValue -Settings $Settings -Name 'OutputFormats' |
+            Where-Object { $_ -in $FormatNames }
+    )
     for ($Index = 0; $Index -lt $FormatNames.Count; $Index++) {
         $Format = $FormatNames[$Index]
         $FormatCheckBoxes[$Format] = New-Object System.Windows.Forms.CheckBox
@@ -510,8 +530,8 @@ function Get-ExportConfiguration {
         $FormatCheckBoxes[$Format].Location = [System.Drawing.Point]::new((235 + ($Index * 123)), 489)
         $FormatCheckBoxes[$Format].Size = New-Object System.Drawing.Size(125, 24)
         $FormatCheckBoxes[$Format].Checked = ($Format -in @('HTML', 'JSON'))
-        if ($null -ne $Settings -and $Settings.OutputFormats) {
-            $FormatCheckBoxes[$Format].Checked = ($Format -in @($Settings.OutputFormats))
+        if ($SavedFormats.Count -gt 0) {
+            $FormatCheckBoxes[$Format].Checked = ($Format -in $SavedFormats)
         }
         $Form.Controls.Add($FormatCheckBoxes[$Format])
     }
@@ -521,8 +541,9 @@ function Get-ExportConfiguration {
     $DownloadImagesCheckBox.Location = New-Object System.Drawing.Point(235, 519)
     $DownloadImagesCheckBox.Size = New-Object System.Drawing.Size(500, 24)
     $DownloadImagesCheckBox.Checked = $true
-    if ($null -ne $Settings -and $null -ne $Settings.DownloadImages) {
-        $DownloadImagesCheckBox.Checked = [bool]$Settings.DownloadImages
+    $SavedDownloadImages = Get-OptionalSettingValue -Settings $Settings -Name 'DownloadImages'
+    if ($null -ne $SavedDownloadImages) {
+        $DownloadImagesCheckBox.Checked = [bool]$SavedDownloadImages
     }
     $Form.Controls.Add($DownloadImagesCheckBox)
 
