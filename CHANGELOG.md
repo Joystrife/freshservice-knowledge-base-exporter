@@ -2,9 +2,9 @@
 
 All notable changes to Freshservice Knowledge Base Exporter are documented here.
 
-## [3.5.0-preview] - Unreleased
+## [3.5.0] - 2026-12-11
 
-Experimental implementation; not yet validated end-to-end against a live Freshservice tenant.
+Public release of optional offline image, Word and PDF article exports. The export logic remains based on the v3.4.2 inventory and API retrieval engine.
 
 ### Added
 - Select any combination of per-article HTML, JSON, Word (DOCX), and PDF outputs.
@@ -28,8 +28,8 @@ Experimental implementation; not yet validated end-to-end against a live Freshse
 
 ### Validation
 - Windows PowerShell 5.1 syntax check and offline media, DOCX and PDF smoke tests on GitHub Actions.
-- Live Freshservice image, attachment and document rendering acceptance tests are still required.
-- The previous v3.4.2 release remains stable and unchanged.
+- A real Freshservice article with two screenshots was checked in HTML and DOCX; screenshots were embedded in DOCX and localized in HTML. PDF files were observed being created by Edge/Chrome during an operational export, but complete document fidelity has not been independently reviewed.
+- Complete conversion fidelity for complex articles, protected images and attachments remains outside the verified scope. The previous v3.4.2 release remains available as a rollback option.
 
 
 ## [3.4.2] - 2026-10-19
