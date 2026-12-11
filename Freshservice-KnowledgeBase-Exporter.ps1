@@ -1,8 +1,8 @@
 ﻿#Requires -Version 5.1
-# Freshservice KB Export v3.5.0: automatic Analytics inventory and SecureString-protected preferences
+# Freshservice KB Export v3.5.1-preview.1: automatic Analytics inventory and SecureString-protected preferences
 
 [CmdletBinding()]
-param()
+param([string]$ResumeTransfer)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -333,7 +333,7 @@ namespace FreshserviceFolderPicker {
 function Get-ExportConfiguration {
     $Settings = Read-FreshserviceSettings
     $Form = New-Object System.Windows.Forms.Form
-    $Form.Text = 'Freshservice - Knowledge Base Export v3.5.0'
+    $Form.Text = 'Freshservice - Knowledge Base Export v3.5.1-preview.1'
     $Form.Size = New-Object System.Drawing.Size(790, 780)
     $Form.StartPosition = 'CenterScreen'
     $Form.FormBorderStyle = 'FixedDialog'
@@ -2074,7 +2074,7 @@ function Export-ObjectsToXlsx {
 # -----------------------------------------------------------------------------
 
 # -----------------------------------------------------------------------------
-# Optional offline media and document outputs (v3.5.0)
+# Optional offline media and document outputs (v3.5.x)
 # No credentials are transmitted to image hosts other than the configured tenant.
 # -----------------------------------------------------------------------------
 
@@ -2182,7 +2182,14 @@ function Save-ArticleImageAsPng {
     $Memory = [IO.MemoryStream]::new($Bytes, 0, $Bytes.Length, $false)
     try {
         $Image = [Drawing.Image]::FromStream($Memory, $true, $true)
-        try { $Image.Save($Path, [Drawing.Imaging.ImageFormat]::Png) }
+        try {
+            $Encoded = [IO.MemoryStream]::new()
+            try {
+                $Image.Save($Encoded, [Drawing.Imaging.ImageFormat]::Png)
+                [IO.File]::WriteAllBytes($Path, $Encoded.ToArray())
+            }
+            finally { $Encoded.Dispose() }
+        }
         finally { $Image.Dispose() }
     }
     finally { $Memory.Dispose() }
@@ -2215,7 +2222,7 @@ function Save-ArticleMedia {
             if ($Seen.ContainsKey($RawSrc)) { $LocalSrc = [string]$Seen[$RawSrc] }
             else {
                 $Bytes = $null
-                if ($RawSrc -match '^data:image/(png|jpeg|gif|bmp);base64,(?<data>[A-Za-z0-9+/=\s]+)$') {
+                if ($RawSrc -match '^data:image/(png|jpeg|jpg|gif|bmp);base64,(?<data>[A-Za-z0-9+/=\s]+)$') {
                     $Bytes = [Convert]::FromBase64String($Matches['data'])
                     if ($Bytes.Length -gt 16777216) { throw 'Embedded image exceeds 16 MB.' }
                 }
@@ -2433,6 +2440,253 @@ function Write-ArticlePdf {
     }
 }
 
+
+# -----------------------------------------------------------------------------
+# Short-path staging and verified, bounded transfer
+# -----------------------------------------------------------------------------
+
+function Initialize-ExportTransferNative {
+    if ('FsKbTransferNative' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
+
+public static class FsKbTransferNative {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, uint share,
+        IntPtr security, uint creation, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern uint GetFileAttributesW(string path);
+    public static string Extended(string path) {
+        if (path.StartsWith(@"\\?\")) return path;
+        if (path.StartsWith(@"\\")) return @"\\?\UNC\" + path.Substring(2);
+        return @"\\?\" + path;
+    }
+    public static bool Exists(string path) {
+        uint attributes = GetFileAttributesW(Extended(path));
+        if (attributes != 0xffffffff) return true;
+        int code = Marshal.GetLastWin32Error();
+        if (code == 2 || code == 3) return false;
+        throw new Win32Exception(code);
+    }
+    public static string Hash(string path) {
+        using (SafeFileHandle handle = CreateFileW(Extended(path), 0x80000000u, 1u,
+                IntPtr.Zero, 3u, 0x08000000u, IntPtr.Zero)) {
+            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            using (FileStream stream = new FileStream(handle, FileAccess.Read))
+            using (SHA256 sha = SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
+        }
+    }
+}
+'@
+}
+
+function New-ExportStagingSession {
+    param([Parameter(Mandatory)][string]$DestinationParent)
+    $Parent = [IO.Path]::GetFullPath($DestinationParent)
+    if (-not (Test-Path -LiteralPath $Parent -PathType Container)) {
+        throw 'The selected export destination does not exist.'
+    }
+    $Base = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'FSKB'
+    [void](New-Item -ItemType Directory -Path $Base -Force)
+    $Token = [Guid]::NewGuid().ToString('N').Substring(0,12)
+    $Session = Join-Path $Base $Token
+    $Root = Join-Path $Session 'export'
+    # Keep normal .NET/GDI+ paths short; never silently stage in a shared location.
+    if ($Root.Length -gt 95) {
+        throw 'The local application-data path is too long for safe staging. Choose a Windows profile with a shorter local path.'
+    }
+    [void](New-Item -ItemType Directory -Path $Root -ErrorAction Stop)
+    $Name = 'Freshservice-KB-Report-Export-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + $Token.Substring(0,6)
+    return [PSCustomObject]@{
+        Session = $Session
+        Root = $Root
+        FinalRoot = [IO.Path]::Combine($Parent, $Name)
+        Manifest = Join-Path $Session 'transfer-manifest.json'
+    }
+}
+
+function Get-TransferFilePath {
+    param([string]$Root, [string]$Relative)
+    if ([string]::IsNullOrWhiteSpace($Relative) -or [IO.Path]::IsPathRooted($Relative) -or
+        $Relative -match '(^|[\\/])(\.\.?)([\\/]|$)' -or $Relative -match '[:*?"<>|]') {
+        throw 'Invalid relative path in transfer manifest.'
+    }
+    return $Root.TrimEnd('\') + '\' + $Relative
+}
+
+function New-TransferBatchList {
+    param([string]$Directory, [string]$RelativeDirectory = '', [long]$MaximumBytes = 134217728)
+    # A small subtree can be copied in one call. Split larger trees by subtree
+    # and direct files; a single large file is a batch on its own.
+    $Files = @(Get-ChildItem -LiteralPath $Directory -File -Recurse -Force)
+    $Total = [long](($Files | Measure-Object -Property Length -Sum).Sum)
+    if ($Total -le $MaximumBytes -and $Files.Count -gt 0) {
+        return [PSCustomObject]@{ Directory = $RelativeDirectory; Recursive = $true; Files = $Files }
+    }
+    $Pending = [Collections.Generic.List[object]]::new()
+    $Bytes = [long]0
+    foreach ($File in @(Get-ChildItem -LiteralPath $Directory -File -Force)) {
+        if ($Pending.Count -gt 0 -and ($Bytes + $File.Length -gt $MaximumBytes -or $Pending.Count -ge 32)) {
+            [PSCustomObject]@{ Directory = $RelativeDirectory; Recursive = $false; Files = $Pending.ToArray() }
+            $Pending.Clear()
+            $Bytes = 0
+        }
+        $Pending.Add($File)
+        $Bytes += $File.Length
+    }
+    if ($Pending.Count -gt 0) {
+        [PSCustomObject]@{ Directory = $RelativeDirectory; Recursive = $false; Files = $Pending.ToArray() }
+    }
+    foreach ($Child in @(Get-ChildItem -LiteralPath $Directory -Directory -Force)) {
+        $RelativeChild = if ($RelativeDirectory) { "$RelativeDirectory\$($Child.Name)" } else { $Child.Name }
+        New-TransferBatchList -Directory $Child.FullName -RelativeDirectory $RelativeChild -MaximumBytes $MaximumBytes
+    }
+}
+
+function New-ExportTransferManifest {
+    param([Parameter(Mandatory)]$Staging, [long]$MaximumBytes = 134217728)
+    Initialize-ExportTransferNative
+    foreach ($Item in @(Get-ChildItem -LiteralPath $Staging.Root -Recurse -Force)) {
+        if ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Unexpected reparse point in the staging directory.'
+        }
+    }
+    $Batches = @(
+        foreach ($Batch in @(New-TransferBatchList -Directory $Staging.Root -MaximumBytes $MaximumBytes)) {
+            $Entries = @(
+                foreach ($File in $Batch.Files) {
+                    [PSCustomObject]@{
+                        Relative = $File.FullName.Substring($Staging.Root.Length + 1)
+                        Length = [long]$File.Length
+                        SHA256 = [FsKbTransferNative]::Hash($File.FullName)
+                    }
+                }
+            )
+            [PSCustomObject]@{ Directory = $Batch.Directory; Recursive = $Batch.Recursive; Files = $Entries }
+        }
+    )
+    if ($Batches.Count -eq 0) { throw 'No generated files were found for transfer.' }
+    $Manifest = [PSCustomObject]@{ Version = 1; Destination = $Staging.FinalRoot; Batches = $Batches }
+    # Publish a complete manifest atomically before any source can be removed.
+    $Partial = $Staging.Manifest + '.partial'
+    $Manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $Partial -Encoding UTF8
+    [IO.File]::Move($Partial, $Staging.Manifest)
+    return $Manifest
+}
+
+function Invoke-ExportRobocopy {
+    param([string]$Source, [string]$Destination, [string[]]$FileArguments, [string]$Log)
+    $Exe = Join-Path $env:SystemRoot 'System32\robocopy.exe'
+    if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw 'Robocopy is not available.' }
+    $ArgsList = @($Source, $Destination) + $FileArguments +
+        @('/MT:8', '/R:3', '/W:2', '/XJ', '/COPY:DAT', '/DCOPY:DA', '/NP', '/NJH', '/NJS', "/UNILOG+:$Log")
+    & $Exe @ArgsList | Out-Null
+    $Code = $LASTEXITCODE
+    if ($Code -ge 8) { throw "Robocopy failed with exit code $Code. See the transfer log." }
+}
+
+function Complete-ExportTransfer {
+    param([Parameter(Mandatory)][string]$ManifestPath, $ProgressWindow = $null)
+    Initialize-ExportTransferNative
+    $ManifestPath = [IO.Path]::GetFullPath($ManifestPath)
+    $Session = [IO.Path]::GetDirectoryName($ManifestPath)
+    $Base = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'FSKB'
+    if ([IO.Path]::GetDirectoryName($Session) -ine $Base -or
+        [IO.Path]::GetFileName($Session) -notmatch '^[a-f0-9]{12}$' -or
+        [IO.Path]::GetFileName($ManifestPath) -ine 'transfer-manifest.json') {
+        throw 'Select an original transfer manifest from the local FSKB staging directory.'
+    }
+    $Root = Join-Path $Session 'export'
+    $Manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+    if ($Manifest.Version -ne 1 -or @($Manifest.Batches).Count -eq 0) { throw 'Unsupported or empty transfer manifest.' }
+    $FinalRoot = [string]$Manifest.Destination
+    $Token = [IO.Path]::GetFileName($Session).Substring(0,6)
+    if ($FinalRoot -notmatch ('[\\]Freshservice-KB-Report-Export-\d{8}-\d{6}-' + $Token + '$') -or
+        $FinalRoot.StartsWith($Base + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Invalid destination in transfer manifest.'
+    }
+    $Log = Join-Path $Session 'transfer.log'
+    $script:CurrentExportRoot = $Session
+    $Count = 0
+    $BatchNumber = 0
+    # Resume is deliberately limited to the exporter-owned staging session.
+    # No /MOVE, /MIR or /PURGE: do not delete any destination file.
+    if (Test-Path -LiteralPath $Root -PathType Container) {
+        Invoke-ExportRobocopy -Source $Root -Destination $FinalRoot -FileArguments @('/E','/XF','*') -Log $Log
+    }
+    foreach ($Batch in @($Manifest.Batches)) {
+        $BatchNumber++
+        if ($null -ne $ProgressWindow) {
+            Update-ProgressWindow -ProgressWindow $ProgressWindow -Message "Transferring and verifying batch $BatchNumber/$(@($Manifest.Batches).Count)..."
+        }
+        $SourceDirectory = $Root
+        $DestinationDirectory = $FinalRoot
+        if ($Batch.Directory) {
+            $SourceDirectory = Get-TransferFilePath -Root $Root -Relative $Batch.Directory
+            $DestinationDirectory = Get-TransferFilePath -Root $FinalRoot -Relative $Batch.Directory
+        }
+        $Pending = @(
+            foreach ($Entry in @($Batch.Files)) {
+                $SourceFile = Get-TransferFilePath -Root $Root -Relative $Entry.Relative
+                $DestinationFile = Get-TransferFilePath -Root $FinalRoot -Relative $Entry.Relative
+                if ([FsKbTransferNative]::Exists($DestinationFile) -and
+                    [FsKbTransferNative]::Hash($DestinationFile) -eq $Entry.SHA256) { continue }
+                if (-not (Test-Path -LiteralPath $SourceFile -PathType Leaf)) {
+                    throw "A required file is missing or invalid at the destination and no staged copy remains: $($Entry.Relative)"
+                }
+                $Entry
+            }
+        )
+        if ($Pending.Count -gt 0) {
+            if ($Batch.Recursive) { $CopyArgs = @('/E','/IS','/IT') }
+            else {
+                $CopyArgs = @($Pending | ForEach-Object { [IO.Path]::GetFileName([string]$_.Relative) }) + @('/IS','/IT')
+            }
+            Invoke-ExportRobocopy -Source $SourceDirectory -Destination $DestinationDirectory -FileArguments $CopyArgs -Log $Log
+        }
+        # Verify the entire batch before deleting any staged file in it.
+        foreach ($Entry in @($Batch.Files)) {
+            $DestinationFile = Get-TransferFilePath -Root $FinalRoot -Relative $Entry.Relative
+            if (-not [FsKbTransferNative]::Exists($DestinationFile) -or
+                [FsKbTransferNative]::Hash($DestinationFile) -ne $Entry.SHA256) {
+                throw "SHA-256 verification failed: $($Entry.Relative)"
+            }
+            $SourceFile = Get-TransferFilePath -Root $Root -Relative $Entry.Relative
+            if ((Test-Path -LiteralPath $SourceFile -PathType Leaf) -and
+                [FsKbTransferNative]::Hash($SourceFile) -ne $Entry.SHA256) {
+                throw "A staged file changed after manifest creation: $($Entry.Relative)"
+            }
+        }
+        foreach ($Entry in @($Batch.Files)) {
+            $SourceFile = Get-TransferFilePath -Root $Root -Relative $Entry.Relative
+            if (Test-Path -LiteralPath $SourceFile -PathType Leaf) { Remove-Item -LiteralPath $SourceFile -Force -ErrorAction Stop }
+            $Count++
+        }
+    }
+    # Unexpected files must never be silently discarded.
+    if ((Test-Path -LiteralPath $Root) -and @(Get-ChildItem -LiteralPath $Root -File -Recurse -Force).Count -gt 0) {
+        throw 'Unexpected staged files remain. The staging directory has been retained.'
+    }
+    $Receipt = Join-Path $Session 'transfer-receipt.txt'
+    @("Verified files: $Count", "Verified batches: $BatchNumber", 'Verification: SHA-256', 'Result: Success') |
+        Set-Content -LiteralPath $Receipt -Encoding UTF8
+    Invoke-ExportRobocopy -Source $Session -Destination $FinalRoot -FileArguments @('transfer-receipt.txt','/IS','/IT') -Log $Log
+    if ([FsKbTransferNative]::Hash($Receipt) -ne [FsKbTransferNative]::Hash($FinalRoot + '\transfer-receipt.txt')) {
+        throw 'Transfer receipt verification failed.'
+    }
+    $script:CurrentExportRoot = $FinalRoot
+    # Verified files now reside in the destination. Remove only our session.
+    Remove-Item -LiteralPath $Session -Recurse -Force -ErrorAction Stop
+    return [PSCustomObject]@{ ExportRoot = $FinalRoot; VerifiedFiles = $Count; Batches = $BatchNumber }
+}
+
+
 function Export-FreshserviceKnowledgeBaseFromReport {
     param(
         [Parameter(Mandatory)]
@@ -2446,12 +2700,9 @@ function Export-FreshserviceKnowledgeBaseFromReport {
     $SelectedFormats = @($Configuration.OutputFormats)
     if ($SelectedFormats.Count -eq 0) { $SelectedFormats = @('HTML', 'JSON') }
     $PdfBrowser = if ('PDF' -in $SelectedFormats) { Find-PdfBrowser } else { $null }
-    $Timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $ExportFolderName = "Freshservice-KB-Report-Export-$Timestamp"
-    $ExportRoot = Join-Path -Path $Configuration.ExportPath -ChildPath $ExportFolderName
-    New-Item -ItemType Directory -Path $ExportRoot -Force | Out-Null
-
-    $script:CurrentExportRoot = $ExportRoot
+    $Staging = New-ExportStagingSession -DestinationParent $Configuration.ExportPath
+    $ExportRoot = $Staging.Root
+    $script:CurrentExportRoot = $Staging.Session
     $LogPath = Join-Path -Path $ExportRoot -ChildPath 'export.log'
     Set-Content -LiteralPath $LogPath -Value 'Freshservice Knowledge Base export from reporting' -Encoding UTF8
 
@@ -2877,8 +3128,13 @@ function Export-FreshserviceKnowledgeBaseFromReport {
     $BasicAuthValue = $null
     $Headers = $null
 
+    Update-ProgressWindow -ProgressWindow $ProgressWindow -Message 'Preparing verified file transfer...'
+    [void](New-ExportTransferManifest -Staging $Staging)
+    $Transfer = Complete-ExportTransfer -ManifestPath $Staging.Manifest -ProgressWindow $ProgressWindow
+
     return [PSCustomObject]@{
-        ExportRoot       = $ExportRoot
+        ExportRoot       = $Transfer.ExportRoot
+        VerifiedFiles    = $Transfer.VerifiedFiles
         SourceRowCount   = $SourceRows.Count
         UniqueIdCount    = $SourceArticles.Count
         CategoryCount    = $Categories.Count
@@ -2907,6 +3163,14 @@ $Configuration = $null
 $ProgressWindow = $null
 
 try {
+    if ($ResumeTransfer) {
+        $ProgressWindow = New-ProgressWindow
+        $Transfer = Complete-ExportTransfer -ManifestPath $ResumeTransfer -ProgressWindow $ProgressWindow
+        Close-ProgressWindow -ProgressWindow $ProgressWindow
+        $ProgressWindow = $null
+        Show-InformationMessage -Title 'Transfer completed' -Message "Verified files: $($Transfer.VerifiedFiles)`r`n`r`nFolder:`r`n$($Transfer.ExportRoot)"
+        exit 0
+    }
     $Configuration = Get-ExportConfiguration
 
     if ($null -eq $Configuration) {
@@ -2966,6 +3230,8 @@ Images not downloaded: $($Result.ImagesFailed)
 
 $XlsxMessage
 
+Verified transferred files: $($Result.VerifiedFiles)
+
 Folder:
 $($Result.ExportRoot)
 "@
@@ -2993,6 +3259,8 @@ Logged errors: $($Result.ErrorCount)
 
 $XlsxMessage
 
+Verified transferred files: $($Result.VerifiedFiles)
+
 Folder:
 $($Result.ExportRoot)
 
@@ -3019,6 +3287,10 @@ catch {
         $ErrorMessage += "`r`n`r`nPartial files and execution logs are available in:`r`n$script:CurrentExportRoot"
     }
 
+    if ($script:CurrentExportRoot -and (Test-Path -LiteralPath (Join-Path $script:CurrentExportRoot 'transfer-manifest.json') -PathType Leaf)) {
+        $ManifestFile = Join-Path $script:CurrentExportRoot 'transfer-manifest.json'
+        $ErrorMessage += "`r`n`r`nResume only the transfer (no API calls) with -ResumeTransfer `"$ManifestFile`"."
+    }
     Show-ErrorMessage -Message $ErrorMessage
     exit 1
 }
