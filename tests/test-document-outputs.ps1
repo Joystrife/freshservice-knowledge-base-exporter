@@ -90,11 +90,11 @@ try {
     $Browser = Find-PdfBrowser
     if (-not $Browser) { throw 'PDF smoke test cannot run: Edge or Chrome is missing on Windows runner.' }
     $LocalHtml = Join-Path $Temporary 'article.html'
-    $Pdf = Join-Path $Temporary 'article.pdf'
+    $Pdf = Join-Path $Temporary ('article-' + [char]0x00E9 + '.pdf')
     Set-Content -LiteralPath $LocalHtml -Value $Output.Html -Encoding UTF8
     Write-ArticlePdf -HtmlPath $LocalHtml -PdfPath $Pdf -BrowserPath $Browser
     if ((Get-Item -LiteralPath $Pdf).Length -lt 1000) { throw 'PDF is unexpectedly small.' }
-    Write-Host 'PDF output with local image: PASS'
+    Write-Host 'PDF output with local image and Unicode filename: PASS'
 
     if (Test-AllowedImageUri -Uri ([Uri]'http://example.org/a.png') -TenantHost 'example.freshservice.com') { throw 'HTTP image should be blocked.' }
     if (Test-AllowedImageUri -Uri ([Uri]'https://127.0.0.1/a.png') -TenantHost 'example.freshservice.com') { throw 'Loopback image should be blocked.' }
