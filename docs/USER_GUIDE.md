@@ -1,4 +1,4 @@
-# Freshservice Knowledge Base Exporter v3.5.0-preview — User Guide
+# Freshservice Knowledge Base Exporter v3.5.0 — User Guide
 
 ## 1. Purpose
 
@@ -153,7 +153,7 @@ To check completeness, compare unique IDs, **successful API reads**, and the per
 - PDF is generated from the localized HTML using a locally installed Edge or Chrome browser in headless mode. The script checks whether a browser is available before starting an export with PDF selected.
 - Remote HTTPS images are downloaded without API credentials unless hosted on the exact configured Freshservice tenant. Redirects are inspected individually; HTTP, loopback and non-public destinations are blocked. Only supported raster images are currently converted to PNG.
 - `articles-complete.json` always contains the original API records. Individual article JSON is created only when JSON is selected; this preserves an independent data backup.
-- This is a preview implementation. Repeat an export on representative articles containing screenshots, lists, tables, and links before using Word/PDF as an official archive.
+- Before treating Word/PDF as a complete archive, inspect an export of representative articles containing screenshots, lists, tables and links. The output fidelity of every Freshservice article layout or SSO-protected image has not been validated.
 
 ## 10. Maintenance and security
 
