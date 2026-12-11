@@ -1,10 +1,10 @@
-# Freshservice Knowledge Base Exporter — v3.5.0 preview
+# Freshservice Knowledge Base Exporter v3.5.0
 
 A Windows PowerShell 5.1 desktop utility for exporting Freshservice **Solutions / Knowledge Base** articles into HTML, JSON, editable Word (DOCX), and PDF, with optional locally stored article images, CSV inventories, and execution logs.
 
 The interface, progress dialogs, error messages and generated HTML metadata are in English. The exporter uses Freshservice REST API v2 and supports two ways to build the source article inventory.
 
-**Latest stable release:** [v3.4.2](https://github.com/Joystrife/freshservice-knowledge-base-exporter/releases/tag/v3.4.2). See the [release notes](docs/releases/v3.4.2.md) and [changelog](CHANGELOG.md) for details.
+**Current source version:** **v3.5.0**. Read the [v3.5.0 release notes](docs/releases/v3.5.0.md) and [changelog](CHANGELOG.md). The previous [v3.4.2 release](https://github.com/Joystrife/freshservice-knowledge-base-exporter/releases/tag/v3.4.2) remains available for rollback.
 
 ## Features
 
@@ -20,7 +20,7 @@ The interface, progress dialogs, error messages and generated HTML metadata are 
 - Optional Windows-user-protected storage of the Analytics URL and API key using `ConvertFrom-SecureString` / DPAPI.
 - File/path-name sanitization for Windows paths; optional XLSX index when Microsoft Excel automation is available.
 
-**Preview status:** This branch is **not the stable release**. The stable, fully tested API exporter remains [v3.4.2](https://github.com/Joystrife/freshservice-knowledge-base-exporter/releases/tag/v3.4.2). The new media and document features have Windows PowerShell 5.1 offline smoke tests, but they have not been tested end-to-end against a live Freshservice tenant.
+**Validation scope:** v3.5.0 passed Windows PowerShell 5.1 automated tests for syntax, inline-image localization, DOCX embedding, PDF output and security URL checks. A real Freshservice article was also exported with text and two embedded screenshots in DOCX and local image references in HTML. Complete PDF fidelity and every possible Freshservice image source have **not** been validated. Review the [known limitations](#document-and-image-handling-v350) before relying on exports for long-term records.
 
 For complete setup and troubleshooting instructions, see the [English user guide](docs/USER_GUIDE.md).
 
@@ -68,14 +68,14 @@ Each run creates a dated export directory. Each article may include `.html`, `.j
 
 The exported set is limited to article IDs present in the source inventory **and** readable with the supplied API credentials. The completion summary and `articles-clean.csv` report **successful API reads separately from successful HTML, JSON, DOCX, PDF and image outputs**. Review `export-errors.csv` and `export.log` if an image or format cannot be produced.
 
-## Document and image handling (v3.5.0 preview)
+## Document and image handling (v3.5.0)
 
 - The media option processes inline HTML `<img src="...">` references, including supported base64 data images, and downloads accessible HTTPS images to a folder next to each article.
 - Images are converted to PNG for consistent offline HTML, Word, and PDF output. Some formats (such as SVG), attachments, CSS background images, and SSO-only assets are **not guaranteed** to be included. Failed image downloads are recorded as warnings, rather than silently presented as a complete offline copy.
 - To limit SSRF risks, HTTP/local/private image endpoints are rejected. The Freshservice API key is sent only to the **configured tenant hostname**, never to third-party image hosts or redirected destinations.
 - Word `.docx` is built without Office automation and preserves article text, headings, and inline images. Complex HTML layouts may not retain their exact appearance; PDF uses the HTML layout instead.
 - PDF conversion uses Edge/Chrome headless printing locally. Browser availability and organizational restrictions may affect PDF generation; the other selected formats continue independently.
-- The inventory and extraction algorithm from v3.4.2 is retained, and new per-format errors are reported independently. **This branch is experimental until live Freshservice acceptance testing is completed.**
+- The inventory and extraction algorithm from v3.4.2 is retained and errors are reported independently by format. Validate samples with tables, screenshots and links before treating generated PDF or DOCX files as a complete record.
 
 ## Verified end-to-end test (October 19, 2026)
 
@@ -108,9 +108,9 @@ These results validate the tested environment and inventory only. Other Freshser
 
 See [SECURITY.md](SECURITY.md) for more details.
 
-## Preview validation
+## v3.5.0 validation
 
-The document features are checked by a Windows PowerShell 5.1 GitHub Actions smoke test with a synthetic article and an embedded test image. This tests PowerShell syntax, offline HTML media localization, DOCX package structure and image embedding, and PDF generation through an installed browser. It does **not** prove that every Freshservice-hosted image is accessible or that all real-world article layouts render identically.
+Automated Windows PowerShell 5.1 tests validate script parsing, offline HTML image localization, DOCX packaging and embedded images, and PDF generation using a local browser with an accented filename. A real Freshservice article containing two screenshots was checked in Word and HTML. The browser produced PDF files in an operational run, but their complete content and rendering were not independently audited. These checks do **not** prove that every Freshservice image is accessible or that all article layouts render identically.
 
 ## Compatibility notes
 
