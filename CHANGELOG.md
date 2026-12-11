@@ -20,6 +20,10 @@ Experimental implementation; not yet validated end-to-end against a live Freshse
 - Allow HTTPS image retrieval only, with checks blocking loopback, local and private destinations.
 - Limit individual image downloads to 16 MiB and validate the downloaded content as supported raster image data.
 
+### Fixed
+- Restore preferences written by v3.4.x without accessing absent `OutputFormats` and `DownloadImages` properties under PowerShell StrictMode. HTML and JSON remain selected by default, and image downloading defaults to enabled.
+- Add a regression test for older preference files and for current output-format/image preferences.
+
 ### Validation
 - Windows PowerShell 5.1 syntax check and offline media, DOCX and PDF smoke tests on GitHub Actions.
 - Live Freshservice image, attachment and document rendering acceptance tests are still required.
