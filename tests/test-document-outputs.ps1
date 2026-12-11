@@ -69,6 +69,19 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $Temporary 'example_media\image-001.png'))) { throw 'Image was not saved.' }
     Write-Host 'Offline HTML/media: PASS'
 
+    $JpegBitmap = [Drawing.Bitmap]::new(8, 8)
+    $JpegMemory = [IO.MemoryStream]::new()
+    try {
+        $JpegBitmap.Save($JpegMemory, [Drawing.Imaging.ImageFormat]::Jpeg)
+        $JpegHtml = '<img src="data:image/jpg;base64,' + [Convert]::ToBase64String($JpegMemory.ToArray()) + '">'
+        $JpegOutput = Save-ArticleMedia -Html $JpegHtml -ArticleDirectory $Temporary -ArticleBaseName 'jpeg' -ArticleUrl 'https://example.freshservice.com/a/solutions/articles/123' -TenantHost 'example.freshservice.com' -ApiHeaders @{ Authorization = 'Basic not-a-real-key' }
+        if ($JpegOutput.Downloaded -ne 1 -or $JpegOutput.Failed -ne 0) { throw 'Embedded JPEG alias test failed.' }
+        $PngBytes = [IO.File]::ReadAllBytes((Join-Path $Temporary 'jpeg_media\image-001.png'))
+        if ([BitConverter]::ToString($PngBytes, 0, 8) -ne '89-50-4E-47-0D-0A-1A-0A') { throw 'Image conversion did not generate PNG.' }
+    }
+    finally { $JpegMemory.Dispose(); $JpegBitmap.Dispose() }
+    Write-Host 'Embedded JPEG alias and in-memory PNG encoding: PASS'
+
     $Docx = Join-Path $Temporary 'article.docx'
     Write-ArticleDocx -Html $Output.Html -ArticleDirectory $Temporary -OutputPath $Docx
     if (-not (Test-Path -LiteralPath $Docx -PathType Leaf)) { throw 'DOCX output is missing.' }
@@ -166,6 +179,7 @@ try {
     if ([FsKbTransferNative]::Hash($Result.ExportRoot + '\' + $Second.Relative) -ne $Second.SHA256) {
         throw 'Recovered file is not identical to the manifest.'
     }
+    if ($LASTEXITCODE -ne 0) { throw 'A successful native copy must not leave a failing PowerShell exit code.' }
     Write-Host 'Bounded transfer, integrity failure retention and transfer-only resume: PASS'
 }
 finally {
