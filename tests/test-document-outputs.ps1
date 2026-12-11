@@ -137,6 +137,27 @@ try {
     if ($LongTarget.Length -le 260) { throw 'Long-path test did not exceed MAX_PATH.' }
     $Manifest = New-ExportTransferManifest -Staging $Session
     if (@($Manifest.Batches).Count -ne 1) { throw 'Small export should use one transfer batch.' }
+    if ($DeepParent.Length -le 120) { throw 'Destination test must exceed the former UI limit.' }
+    $UiAst = @($Functions | Where-Object { $_.Name -eq 'Get-ExportConfiguration' })[0]
+    if ($UiAst.Extent.Text -match '\$ExportPath\.Length\s*-gt\s*120') {
+        throw 'The obsolete destination path cap is still active in the GUI.'
+    }
+    # An unexpected file must be rejected before Robocopy sees the subtree.
+    $Unexpected = Join-Path $Nested 'unexpected.txt'
+    [IO.File]::WriteAllText($Unexpected, 'not in manifest')
+    $Rejected = $false
+    try { [void](Complete-ExportTransfer -ManifestPath $Session.Manifest) }
+    catch {
+        if ($_.Exception.Message -notmatch 'Unexpected staged files') { throw }
+        $Rejected = $true
+    }
+    if (-not $Rejected -or [FsKbTransferNative]::Exists($Session.FinalRoot) -or
+        -not (Test-Path -LiteralPath $Unexpected)) {
+        throw 'Unexpected staged files must be retained without starting transfer.'
+    }
+    Remove-Item -LiteralPath $Unexpected
+    Write-Host 'Long destination selection and unexpected-file rejection: PASS'
+
     $Result = Complete-ExportTransfer -ManifestPath $Session.Manifest
     if ($Result.VerifiedFiles -ne 1 -or [FsKbTransferNative]::Hash($LongTarget) -ne $Expected) {
         throw 'Long-path transfer did not preserve content.'
@@ -188,4 +209,66 @@ finally {
     }
     # The runner is disposable; a legacy provider may not remove deep paths.
     Remove-Item -LiteralPath $TestParent -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+
+# Exercise the complete export orchestrator without a tenant or Office.
+# Stub only remote reads, progress UI and optional Excel automation.
+$IntegrationParent = Join-Path ([IO.Path]::GetTempPath()) ('fs-kb-integration-' + [Guid]::NewGuid().ToString('N').Substring(0,8))
+[void](New-Item -ItemType Directory -Path $IntegrationParent)
+$Input = Join-Path $IntegrationParent 'inventory.csv'
+@('ID;Title;Category;Folder','100001;Example one;Example category;Example folder','100001;Example one;Example category;Example folder','100002;Example two;Example category;Example folder') |
+    Set-Content -LiteralPath $Input -Encoding UTF8
+$script:MockArticleReads = 0
+function Update-ProgressWindow { param($ProgressWindow, $Message) }
+function Export-ObjectsToXlsx { param($Rows, $Path, $WorksheetName) return $false }
+function Get-FreshservicePagedCollection {
+    param($BaseUri, $CollectionProperty, $Headers, $PerPage, $ProgressWindow)
+    if ($CollectionProperty -eq 'categories') { return [PSCustomObject]@{ id = 101; name = 'Example category' } }
+    if ($CollectionProperty -eq 'folders') {
+        return [PSCustomObject]@{ id = 102; name = 'Example folder'; category_id = 101; parent_id = $null; workspace_id = 1 }
+    }
+    throw 'Unexpected collection request.'
+}
+function Invoke-FreshserviceGet {
+    param($Uri, $Headers)
+    $script:MockArticleReads++
+    $Id = [long]($Uri.Split('/')[-1])
+    if ($Id -eq 100002) { throw 'Synthetic API failure' }
+    return [PSCustomObject]@{ article = [PSCustomObject]@{
+        id = $Id; title = 'Example one'; folder_id = 102; category_id = 101
+        description = '<p>Example article content.</p>'; description_text = 'Example article content.'
+        workspace_id = 1; status = 2; article_type = 1
+        created_at = '2025-01-01T00:00:00Z'; updated_at = '2025-01-02T00:00:00Z'
+    } }
+}
+try {
+    $Config = [PSCustomObject]@{
+        Domain = 'example.freshservice.com'; ApiKey = 'synthetic-only'; BasicPassword = 'X'
+        ExportPath = $IntegrationParent; SourceMode = 'Manual'; SourceFile = $Input
+        OutputFormats = @('HTML','JSON','DOCX','PDF'); DownloadImages = $true
+    }
+    $Run = Export-FreshserviceKnowledgeBaseFromReport -Configuration $Config -ProgressWindow ([PSCustomObject]@{})
+    if ($Run.SourceRowCount -ne 3 -or $Run.UniqueIdCount -ne 2 -or $script:MockArticleReads -ne 2 -or
+        $Run.SuccessCount -ne 1 -or $Run.FailureCount -ne 1 -or
+        $Run.HtmlSaved -ne 1 -or $Run.JsonSaved -ne 1 -or $Run.DocxSaved -ne 1 -or $Run.PdfSaved -ne 1) {
+        throw 'Full export counters or deduplication changed.'
+    }
+    $Inventory = @(Import-Csv -LiteralPath (Join-Path $Run.ExportRoot 'articles-clean.csv') -Delimiter ';')
+    $Success = @($Inventory | Where-Object { $_.ApiResult -eq 'Success' })[0]
+    foreach ($Field in @('HtmlFile','JsonFile','DocxFile','PdfFile')) {
+        $Relative = $Success.$Field
+        if ([string]::IsNullOrWhiteSpace($Relative) -or [IO.Path]::IsPathRooted($Relative) -or
+            -not [FsKbTransferNative]::Exists((Join-Path $Run.ExportRoot $Relative))) {
+            throw "Final inventory has an invalid relative output path: $Field"
+        }
+    }
+    $Errors = @(Import-Csv -LiteralPath (Join-Path $Run.ExportRoot 'export-errors.csv') -Delimiter ';')
+    if ($Errors.Count -ne 1 -or $Errors[0].Level -ne 'ArticleApi') { throw 'API errors were not retained in final export.' }
+    if (-not (Test-Path -LiteralPath (Join-Path $Run.ExportRoot 'transfer-receipt.txt')) -or
+        -not (Test-Path -LiteralPath $Input)) { throw 'Transfer receipt or original inventory is missing.' }
+    Write-Host 'End-to-end mocked export: deduplication, four formats, relative paths and error reporting: PASS'
+}
+finally {
+    Remove-Item -LiteralPath $IntegrationParent -Recurse -Force -ErrorAction SilentlyContinue
 }
