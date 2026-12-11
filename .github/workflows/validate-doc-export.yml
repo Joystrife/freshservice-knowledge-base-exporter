@@ -1,0 +1,20 @@
+name: Validate PowerShell document exporter
+on:
+  push:
+    branches:
+      - feature/v3.5-document-media-export
+      - main
+  pull_request:
+    paths:
+      - 'Freshservice-KnowledgeBase-Exporter.ps1'
+      - 'tests/**'
+      - '.github/workflows/validate-doc-export.yml'
+
+jobs:
+  powershell-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse script and smoke-test local HTML/DOCX/PDF output
+        shell: powershell
+        run: .\\tests\\test-document-outputs.ps1

@@ -1,10 +1,10 @@
-# Freshservice Knowledge Base Exporter v3.4.2
+# Freshservice Knowledge Base Exporter v3.5.0
 
-A Windows PowerShell 5.1 desktop utility for exporting Freshservice **Solutions / Knowledge Base** articles into local, browsable HTML and structured JSON, with CSV inventories and execution logs.
+A Windows PowerShell 5.1 desktop utility for exporting Freshservice **Solutions / Knowledge Base** articles into HTML, JSON, editable Word (DOCX), and PDF, with optional locally stored article images, CSV inventories, and execution logs.
 
 The interface, progress dialogs, error messages and generated HTML metadata are in English. The exporter uses Freshservice REST API v2 and supports two ways to build the source article inventory.
 
-**Latest stable release:** [v3.4.2](https://github.com/Joystrife/freshservice-knowledge-base-exporter/releases/tag/v3.4.2). See the [release notes](docs/releases/v3.4.2.md) and [changelog](CHANGELOG.md) for details.
+**Current source version:** **v3.5.0**. Read the [v3.5.0 release notes](docs/releases/v3.5.0.md) and [changelog](CHANGELOG.md). The previous [v3.4.2 release](https://github.com/Joystrife/freshservice-knowledge-base-exporter/releases/tag/v3.4.2) remains available for rollback.
 
 ## Features
 
@@ -12,11 +12,15 @@ The interface, progress dialogs, error messages and generated HTML metadata are 
 - **Manual inventory** from an existing `.csv` or `.xlsx` reporting file.
 - Article-ID deduplication (one content request per unique ID).
 - Retrieval of article details by ID and category/folder metadata through the API.
-- HTML and JSON files grouped into category/folder directories when mappings are available.
+- User-selectable **HTML**, **JSON**, **Word (DOCX)**, and **PDF** formats, in any combination; category/folder grouping is preserved.
+- Optional download of inline article images into local per-article media folders; HTML uses relative local image paths, DOCX embeds images, and PDF is printed from the localized HTML.
+- Word export uses built-in .NET APIs (Microsoft Word is **not required**); PDF export requires a locally installed **Microsoft Edge or Google Chrome** browser.
 - Consolidated CSV inventory, source inventory, JSON aggregation, logging, and per-article error tracking.
 - Windows Forms interface with validation, progress display, and modern folder selection.
 - Optional Windows-user-protected storage of the Analytics URL and API key using `ConvertFrom-SecureString` / DPAPI.
 - File/path-name sanitization for Windows paths; optional XLSX index when Microsoft Excel automation is available.
+
+**Validation scope:** v3.5.0 passed Windows PowerShell 5.1 automated tests for syntax, inline-image localization, DOCX embedding, PDF output and security URL checks. A real Freshservice article was also exported with text and two embedded screenshots in DOCX and local image references in HTML. Complete PDF fidelity and every possible Freshservice image source have **not** been validated. Review the [known limitations](#document-and-image-handling-v350) before relying on exports for long-term records.
 
 For complete setup and troubleshooting instructions, see the [English user guide](docs/USER_GUIDE.md).
 
@@ -27,6 +31,7 @@ For complete setup and troubleshooting instructions, see the [English user guide
 - An authorized Freshservice API key with access to the relevant Solutions articles, categories, and folders.
 - For automatic inventory: an existing scheduled **Solutions** Analytics Data Export set to **API** delivery.
 - For manual inventory: a CSV/XLSX report containing at least an `ID` column.
+- For **PDF output only:** Microsoft Edge or Google Chrome installed on the Windows computer. Word (DOCX) export does not require Microsoft Office.
 
 ## Quick start
 
@@ -40,7 +45,8 @@ For complete setup and troubleshooting instructions, see the [English user guide
 
 4. Enter your Freshservice domain (for example `yourcompany.freshservice.com`) and API key. The Basic Auth password field uses the placeholder `X`; do not enter your personal password.
 5. Choose **Automatic** (scheduled Analytics API export URL) or **Manual** (reporting CSV/XLSX).
-6. Choose an export destination and click **Start export**.
+6. Select one or more output formats (**HTML**, **JSON**, **Word**, **PDF**), and optionally leave **Download and embed article images** enabled.
+7. Choose an export destination and click **Start export**.
 
 An organization may require an approved execution policy or additional permissions. Follow your organization's security policies.
 
@@ -58,9 +64,18 @@ The tool downloads the **latest available scheduled export** and then retrieves 
 
 ## Output
 
-Each run creates a dated export directory with article HTML/JSON, consolidated JSON, an index CSV, reference category/folder JSON files, and an execution log. The XLSX index is optional.
+Each run creates a dated export directory. Each article may include `.html`, `.json`, `.docx`, `.pdf` and an `<ArticleID>_media/` image folder, depending on format selections and available images. Consolidated JSON, a CSV inventory, category/folder JSON files and logs are always created. The XLSX index is optional.
 
-The exported set is limited to article IDs present in the source inventory **and** readable with the supplied API credentials. The completion summary separately reports **successful API reads** and **HTML+JSON article files actually saved**. Review any file-writing failures in the error log.
+The exported set is limited to article IDs present in the source inventory **and** readable with the supplied API credentials. The completion summary and `articles-clean.csv` report **successful API reads separately from successful HTML, JSON, DOCX, PDF and image outputs**. Review `export-errors.csv` and `export.log` if an image or format cannot be produced.
+
+## Document and image handling (v3.5.0)
+
+- The media option processes inline HTML `<img src="...">` references, including supported base64 data images, and downloads accessible HTTPS images to a folder next to each article.
+- Images are converted to PNG for consistent offline HTML, Word, and PDF output. Some formats (such as SVG), attachments, CSS background images, and SSO-only assets are **not guaranteed** to be included. Failed image downloads are recorded as warnings, rather than silently presented as a complete offline copy.
+- To limit SSRF risks, HTTP/local/private image endpoints are rejected. The Freshservice API key is sent only to the **configured tenant hostname**, never to third-party image hosts or redirected destinations.
+- Word `.docx` is built without Office automation and preserves article text, headings, and inline images. Complex HTML layouts may not retain their exact appearance; PDF uses the HTML layout instead.
+- PDF conversion uses Edge/Chrome headless printing locally. Browser availability and organizational restrictions may affect PDF generation; the other selected formats continue independently.
+- The inventory and extraction algorithm from v3.4.2 is retained and errors are reported independently by format. Validate samples with tables, screenshots and links before treating generated PDF or DOCX files as a complete record.
 
 ## Verified end-to-end test (October 19, 2026)
 
@@ -92,6 +107,10 @@ These results validate the tested environment and inventory only. Other Freshser
 - Verify scope and authorization before bulk exporting an organization's content.
 
 See [SECURITY.md](SECURITY.md) for more details.
+
+## v3.5.0 validation
+
+Automated Windows PowerShell 5.1 tests validate script parsing, offline HTML image localization, DOCX packaging and embedded images, and PDF generation using a local browser with an accented filename. A real Freshservice article containing two screenshots was checked in Word and HTML. The browser produced PDF files in an operational run, but their complete content and rendering were not independently audited. These checks do **not** prove that every Freshservice image is accessible or that all article layouts render identically.
 
 ## Compatibility notes
 

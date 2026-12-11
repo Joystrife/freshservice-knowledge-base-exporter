@@ -1,8 +1,8 @@
-# Freshservice Knowledge Base Exporter v3.4.2 — User Guide
+# Freshservice Knowledge Base Exporter v3.5.0 — User Guide
 
 ## 1. Purpose
 
-This Windows PowerShell utility exports Freshservice **Solutions / Knowledge Base** articles to browsable **HTML** and structured **JSON**, with a consolidated **CSV** inventory, category and folder reference data, and execution logs.
+This Windows PowerShell utility exports Freshservice **Solutions / Knowledge Base** articles to selected **HTML**, **JSON**, **DOCX**, and **PDF** formats, with optional offline images, a consolidated **CSV** inventory, category and folder reference data, and execution logs.
 
 Two inventory modes are available:
 
@@ -18,6 +18,7 @@ Both modes deduplicate article IDs and then retrieve article content individuall
 - A Freshservice API key authorized to read the articles and associated metadata.
 - For automatic mode, a scheduled **Solutions** Data Export configured for API delivery that has completed at least one run.
 - For manual mode, a CSV or XLSX inventory containing an **ID** column.
+- For PDF output, **Microsoft Edge or Google Chrome** installed locally. Word export needs no Microsoft Office installation.
 
 Normal use does not require Windows administrator privileges. Follow your organization's security and execution policies.
 
@@ -37,8 +38,10 @@ Complete the graphical form:
 2. **Freshservice API key:** a key belonging to an authorized account.
 3. **Basic Auth password:** keep the placeholder `X`; do not enter a personal password.
 4. **Inventory source:** Automatic or Manual.
-5. **Export destination:** select a local or authorized network directory.
-6. Click **Start export** and check the completion dialog.
+5. **Output formats:** select any combination of HTML, JSON, Word (DOCX), and PDF. At least one format is required.
+6. **Download and embed article images:** enabled by default for localizing supported images referenced by the article HTML.
+7. **Export destination:** select a local or authorized network directory.
+8. Click **Start export** and check the completion dialog.
 
 ## 4. Automatic Analytics inventory
 
@@ -70,7 +73,8 @@ The script removes invalid or duplicated identifiers, then uses the same article
 3. Retrieve Freshservice categories and folders.
 4. Call the article detail API for each unique ID.
 5. Organize article exports by category and folder using available metadata.
-6. Generate HTML, JSON, inventories, and logs.
+6. Download inline article images where possible, rewrite supported HTML image paths locally, and generate selected HTML, JSON, DOCX and PDF outputs.
+7. Generate the CSV/JSON inventories and execution logs, even if an individual document format fails.
 
 Primary API endpoints:
 
@@ -91,8 +95,12 @@ Freshservice-KB-Report-Export-.../
 ├── Articles/
 │   └── <Category>/
 │       └── <Folder>/
-│           ├── <ID>_<Title>.html
-│           └── <ID>_<Title>.json
+│           ├── <ID>_<Title>.html       (if HTML selected)
+│           ├── <ID>_<Title>.json       (if JSON selected)
+│           ├── <ID>_<Title>.docx       (if Word selected)
+│           ├── <ID>_<Title>.pdf        (if PDF selected)
+│           └── <ID>_media/            (downloaded inline images)
+│               └── image-001.png
 ├── source-deduplicated.csv
 ├── categories.json
 ├── folders.json
@@ -108,7 +116,7 @@ Articles without resolvable category/folder IDs are still exported using fallbac
 
 ## 8. Saved preferences
 
-The application can remember the domain, mode, destination folder, and Analytics URL. Saving the API key is **optional**.
+The application can remember the domain, mode, destination folder, selected output formats, image option, and Analytics URL. Saving the API key is **optional**.
 
 Configuration is stored under:
 
@@ -129,10 +137,23 @@ Disabling preference storage does not prevent a one-time export.
 | HTTP 401 / 403 | Verify credentials and access to the inventory/article. |
 | Missing ID column | Check the report fields and file structure. |
 | XLSX not generated | Use `articles-clean.csv`; Excel automation may be unavailable. |
+| PDF browser not found | Install Edge/Chrome or deselect PDF; other outputs do not require a browser. |
+| Image unavailable | See `ArticleMedia` warnings in `export-errors.csv`; an authenticated browser session may be needed for some assets. |
+| DOCX/PDF output failed | Review the format-specific result columns and errors, then retry with a single selected format. |
 | Article-level failure | Check `export-errors.csv` and `export.log`. |
 | Preferences not saved | Export can continue without locally stored settings. |
 
-To check completeness, compare the unique ID count, the number of **successful API reads**, the number of **HTML and JSON article pairs saved**, and any article-level failures. These counts are distinct: an API request may succeed even if saving the article files fails on Windows. Directory names are sanitized to remove trailing spaces and periods.
+To check completeness, compare unique IDs, **successful API reads**, and the per-format counts for **HTML, JSON, DOCX, PDF**, plus the numbers of localized and unavailable images. These counts are distinct: an API request may succeed even if saving the article files fails on Windows. Directory names are sanitized to remove trailing spaces and periods.
+
+## Offline media and document output
+
+- The image downloader processes accessible HTTPS and base64 inline `<img src>` references. Media are stored beside the article in an `<ArticleID>_media` folder. This is not a general attachment downloader.
+- HTML replaces successfully retrieved image references with relative paths. If an image cannot be retrieved, its remote URL remains and an explicit warning is logged. Do not treat that article as fully self-contained.
+- Word (DOCX) packages the downloaded images inside the file without requiring Word. Basic headings, paragraphs, and image order are preserved; highly complex HTML tables or styling may be simplified.
+- PDF is generated from the localized HTML using a locally installed Edge or Chrome browser in headless mode. The script checks whether a browser is available before starting an export with PDF selected.
+- Remote HTTPS images are downloaded without API credentials unless hosted on the exact configured Freshservice tenant. Redirects are inspected individually; HTTP, loopback and non-public destinations are blocked. Only supported raster images are currently converted to PNG.
+- `articles-complete.json` always contains the original API records. Individual article JSON is created only when JSON is selected; this preserves an independent data backup.
+- Before treating Word/PDF as a complete archive, inspect an export of representative articles containing screenshots, lists, tables and links. The output fidelity of every Freshservice article layout or SSO-protected image has not been validated.
 
 ## 10. Maintenance and security
 

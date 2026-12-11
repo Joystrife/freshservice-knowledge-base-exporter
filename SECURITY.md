@@ -15,6 +15,16 @@ Exported KB articles may contain internal network paths, employee names, system 
 
 The included `.gitignore` reduces the chance of adding generated reports, but is **not** a complete data-loss prevention mechanism. Inspect changes before every commit.
 
+## Remote image retrieval (v3.5)
+
+When article image downloading is enabled, the exporter may retrieve images from HTTPS hosts referenced by the article HTML, including external CDNs. These assets should be treated as potentially untrusted input.
+
+- The Freshservice API key is sent only to the exact configured Freshservice tenant host. It is not forwarded to a third-party host, including after redirects.
+- The image downloader rejects HTTP, local and private network destinations and validates redirect targets before contacting them.
+- Downloads are limited to 16 MiB per image and must be decoded as supported raster images.
+- Some SSO-protected images, SVG images, attachments and CSS background assets may not be available. Failed retrievals are recorded in the export log.
+- As with any bulk export, use a destination whose permissions match the confidentiality of the underlying Knowledge Base.
+
 ## Scope and authorization
 
 The tool retrieves article IDs from a report or the latest scheduled Analytics export, then uses the supplied Freshservice API credentials to retrieve content. Accessible results are limited by the source inventory and the credentials' permissions.
