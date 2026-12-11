@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-# Freshservice KB Export v3.5.0-preview.1: automatic Analytics inventory and SecureString-protected preferences
+# Freshservice KB Export v3.5.0-preview.2: automatic Analytics inventory and SecureString-protected preferences
 
 [CmdletBinding()]
 param()
@@ -333,7 +333,7 @@ namespace FreshserviceFolderPicker {
 function Get-ExportConfiguration {
     $Settings = Read-FreshserviceSettings
     $Form = New-Object System.Windows.Forms.Form
-    $Form.Text = 'Freshservice - Knowledge Base Export v3.5.0-preview.1'
+    $Form.Text = 'Freshservice - Knowledge Base Export v3.5.0-preview.2'
     $Form.Size = New-Object System.Drawing.Size(790, 780)
     $Form.StartPosition = 'CenterScreen'
     $Form.FormBorderStyle = 'FixedDialog'
@@ -2388,7 +2388,10 @@ function Write-ArticlePdf {
     if ([string]::IsNullOrWhiteSpace($BrowserPath)) { throw 'Neither Microsoft Edge nor Google Chrome was found.' }
     $FileUrl = [Uri]::new([IO.Path]::GetFullPath($HtmlPath)).AbsoluteUri
     $ProfileDirectory = Join-Path ([IO.Path]::GetTempPath()) ('fs-kb-pdf-' + [Guid]::NewGuid().ToString('N'))
+    $StdoutPath = Join-Path $ProfileDirectory 'browser-stdout.log'
+    $StderrPath = Join-Path $ProfileDirectory 'browser-stderr.log'
     try {
+        [void](New-Item -ItemType Directory -Path $ProfileDirectory -Force -ErrorAction Stop)
         $Arguments = @(
             '--headless=new', '--disable-gpu', '--disable-extensions', '--no-first-run',
             '--disable-javascript', '--no-pdf-header-footer',
@@ -2396,18 +2399,38 @@ function Write-ArticlePdf {
             ('--print-to-pdf="' + $PdfPath + '"'),
             ('"' + $FileUrl + '"')
         )
-        $Process = Start-Process -FilePath $BrowserPath -ArgumentList $Arguments -PassThru -Wait -WindowStyle Hidden -ErrorAction Stop
-        if (-not (Test-Path -LiteralPath $PdfPath -PathType Leaf)) { throw "Browser did not produce the PDF (exit code $($Process.ExitCode))." }
+        # Chromium writes ordinary diagnostics to stderr, even after a valid PDF
+        # has been produced. Capture both streams instead of flooding PowerShell.
+        $Process = Start-Process -FilePath $BrowserPath -ArgumentList $Arguments -PassThru -Wait `
+            -WindowStyle Hidden -RedirectStandardOutput $StdoutPath `
+            -RedirectStandardError $StderrPath -ErrorAction Stop
+
+        if (-not (Test-Path -LiteralPath $PdfPath -PathType Leaf)) {
+            $Message = "Browser did not produce the PDF (exit code $($Process.ExitCode))."
+            # On genuine conversion failure, preserve a short browser diagnostic.
+            if (Test-Path -LiteralPath $StderrPath -PathType Leaf) {
+                $Lines = @(Get-Content -LiteralPath $StderrPath -Tail 5 -ErrorAction SilentlyContinue)
+                $Diagnostic = ($Lines -join ' | ').Trim()
+                if ($Diagnostic.Length -gt 1000) { $Diagnostic = $Diagnostic.Substring(0, 1000) }
+                if ($Diagnostic) { $Message += " Browser diagnostics: $Diagnostic" }
+            }
+            throw $Message
+        }
+
+        # A browser warning does not invalidate a successfully generated PDF.
+        # Check the file itself before reporting success.
         $FileStream = [IO.File]::OpenRead($PdfPath)
         try {
             $Header = New-Object byte[] 4
-            if ($FileStream.Read($Header,0,4) -ne 4 -or [Text.Encoding]::ASCII.GetString($Header) -ne '%PDF') {
+            if ($FileStream.Read($Header, 0, 4) -ne 4 -or [Text.Encoding]::ASCII.GetString($Header) -ne '%PDF') {
                 throw 'Browser returned a file without a valid PDF header.'
             }
         }
         finally { $FileStream.Dispose() }
     }
-    finally { Remove-Item -LiteralPath $ProfileDirectory -Recurse -Force -ErrorAction SilentlyContinue }
+    finally {
+        Remove-Item -LiteralPath $ProfileDirectory -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Export-FreshserviceKnowledgeBaseFromReport {
