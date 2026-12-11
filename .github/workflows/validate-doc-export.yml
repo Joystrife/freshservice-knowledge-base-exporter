@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - feature/v3.5-document-media-export
+      - feature/v3.5.1-export-reliability
       - main
   pull_request:
     paths:
@@ -15,6 +16,6 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Parse script and smoke-test local HTML/DOCX/PDF output
+      - name: Validate local document outputs and verified export transfer
         shell: powershell
         run: .\\tests\\test-document-outputs.ps1
