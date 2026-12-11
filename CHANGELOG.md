@@ -2,6 +2,24 @@
 
 All notable changes to Freshservice Knowledge Base Exporter are documented here.
 
+## [3.5.1-preview.1] - Development preview
+
+### Added
+- Generate exports in a unique short current-user local staging directory.
+- Transfer bounded batches through Robocopy (8 threads), validate SHA-256 before deleting staged files, and write a verified transfer receipt.
+- Resume an interrupted final transfer using its manifest without API requests.
+- Add Windows tests for long destination paths, bounded batches, corruption retention and transfer-only recovery.
+
+### Fixed
+- Encode PNG images in memory before writing them to disk.
+- Accept the common `data:image/jpg;base64` alias for embedded JPEGs.
+- Continue limiting final document names where feasible.
+
+### Scope
+- Keep article retrieval sequential and preserve existing inventory and output formats.
+- No changes to API credential scope or image URL security policy. Protected remote images and persistent PDF conversion failures remain separate investigations.
+- Preview validation is pending; no stable release is claimed.
+
 ## [3.5.0] - 2026-12-11
 
 Public release of optional offline image, Word and PDF article exports. The export logic remains based on the v3.4.2 inventory and API retrieval engine.
