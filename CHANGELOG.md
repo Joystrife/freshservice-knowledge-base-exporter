@@ -21,6 +21,8 @@ Experimental implementation; not yet validated end-to-end against a live Freshse
 - Limit individual image downloads to 16 MiB and validate the downloaded content as supported raster image data.
 
 ### Fixed
+- Capture Edge/Chrome headless PDF stdout/stderr per article instead of flooding the PowerShell console with Chromium messages. Still report a genuine PDF conversion failure and validate the generated PDF header.
+- Include a Unicode PDF filename in the Windows PowerShell smoke test.
 - Restore preferences written by v3.4.x without accessing absent `OutputFormats` and `DownloadImages` properties under PowerShell StrictMode. HTML and JSON remain selected by default, and image downloading defaults to enabled.
 - Add a regression test for older preference files and for current output-format/image preferences.
 
