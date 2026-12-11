@@ -2591,6 +2591,9 @@ function Invoke-ExportRobocopy {
     & $Exe @ArgsList | Out-Null
     $Code = $LASTEXITCODE
     if ($Code -ge 8) { throw "Robocopy failed with exit code $Code. See the transfer log." }
+    # Robocopy uses codes 0-7 for non-fatal results. Normalize the native
+    # exit status so PowerShell/CI does not report a successful copy as failure.
+    $global:LASTEXITCODE = 0
 }
 
 function Complete-ExportTransfer {
