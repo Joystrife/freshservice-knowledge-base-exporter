@@ -507,7 +507,7 @@ function Get-ExportConfiguration {
         $Format = $FormatNames[$Index]
         $FormatCheckBoxes[$Format] = New-Object System.Windows.Forms.CheckBox
         $FormatCheckBoxes[$Format].Text = if ($Format -eq 'DOCX') { 'Word (.docx)' } else { $Format }
-        $FormatCheckBoxes[$Format].Location = New-Object System.Drawing.Point((235 + ($Index * 123)), 489)
+        $FormatCheckBoxes[$Format].Location = [System.Drawing.Point]::new((235 + ($Index * 123)), 489)
         $FormatCheckBoxes[$Format].Size = New-Object System.Drawing.Size(125, 24)
         $FormatCheckBoxes[$Format].Checked = ($Format -in @('HTML', 'JSON'))
         if ($null -ne $Settings -and $Settings.OutputFormats) {
@@ -2172,13 +2172,14 @@ function Save-ArticleMedia {
         [Parameter(Mandatory)][string]$Html,
         [Parameter(Mandatory)][string]$ArticleDirectory,
         [Parameter(Mandatory)][string]$ArticleBaseName,
+        [Parameter(Mandatory)][string]$ArticleUrl,
         [Parameter(Mandatory)][string]$TenantHost,
         [Parameter(Mandatory)][hashtable]$ApiHeaders
     )
 
     $MediaFolderName = "${ArticleBaseName}_media"
     $MediaFolder = Join-Path $ArticleDirectory $MediaFolderName
-    $BaseUri = [Uri]::new("https://$TenantHost/")
+    $BaseUri = [Uri]::new($ArticleUrl)
     $Seen = @{}
     $Status = [PSCustomObject]@{ Html = $Html; Downloaded = 0; Failed = 0; Warnings = [Collections.Generic.List[string]]::new() }
     $TagPattern = '<img\b[^>]*>'
@@ -2673,7 +2674,7 @@ function Export-FreshserviceKnowledgeBaseFromReport {
                 if ($Configuration.DownloadImages) {
                     $MediaResult = Save-ArticleMedia -Html $HtmlDocument `
                         -ArticleDirectory $FolderDirectory -ArticleBaseName ([string]$ArticleId) `
-                        -TenantHost $Configuration.Domain -ApiHeaders $Headers
+                        -ArticleUrl $FreshserviceLink -TenantHost $Configuration.Domain -ApiHeaders $Headers
                     $HtmlDocument = [string]$MediaResult.Html
                     $MediaDownloaded = [int]$MediaResult.Downloaded
                     $MediaFailed = [int]$MediaResult.Failed
