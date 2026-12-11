@@ -2,6 +2,30 @@
 
 All notable changes to Freshservice Knowledge Base Exporter are documented here.
 
+## [3.5.0-preview] - Unreleased
+
+Experimental implementation; not yet validated end-to-end against a live Freshservice tenant.
+
+### Added
+- Select any combination of per-article HTML, JSON, Word (DOCX), and PDF outputs.
+- Download supported inline images from article HTML and store them as per-article local PNG assets.
+- Replace successfully downloaded image URLs in HTML with relative local paths, and embed images in DOCX/PDF outputs.
+- Generate DOCX using built-in .NET ZIP/OpenXML components without Microsoft Office.
+- Produce PDF using a locally installed Edge or Chrome headless browser.
+- Save chosen output formats and the image option in existing Windows user preferences.
+- Report per-format success/failure, downloaded images, and missing images in inventories and logs.
+
+### Security
+- Send Freshservice API credentials only to the exact configured tenant hostname, not to third-party image servers or redirects.
+- Allow HTTPS image retrieval only, with checks blocking loopback, local and private destinations.
+- Limit individual image downloads to 16 MiB and validate the downloaded content as supported raster image data.
+
+### Validation
+- Windows PowerShell 5.1 syntax check and offline media, DOCX and PDF smoke tests on GitHub Actions.
+- Live Freshservice image, attachment and document rendering acceptance tests are still required.
+- The previous v3.4.2 release remains stable and unchanged.
+
+
 ## [3.4.2] - 2026-10-19
 
 First end-to-end validated English edition.
