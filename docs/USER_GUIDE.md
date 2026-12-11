@@ -1,4 +1,4 @@
-# Freshservice Knowledge Base Exporter v3.5.1-preview.1 — User Guide
+# Freshservice Knowledge Base Exporter v3.5.1-preview.2 — User Guide
 
 ## 1. Purpose
 
@@ -43,13 +43,13 @@ Complete the graphical form:
 7. **Export destination:** select a local or authorized network directory.
 8. Click **Start export** and check the completion dialog.
 
-## Export reliability preview (v3.5.1-preview.1)
+## Export reliability preview (v3.5.1-preview.2)
 
 This preview stages the entire export in a unique, short, current-user local application-data directory (`%LOCALAPPDATA%\FSKB\<session>\export`). The selected destination is used for the final export, with a unique suffix on the timestamped folder name. Article inventory, API retrieval and output selection remain unchanged; article generation is still sequential.
 
 The exporter calculates a SHA-256 manifest, then uses Windows Robocopy with eight threads to copy bounded batches (normally at most 128 MiB of file contents, or one larger file). Smaller subtrees are transferred together. Each complete batch is checked against the manifest before its staged files are deleted. This avoids holding two complete exports on the same volume and avoids deleting source files before the independent integrity check. A successful export contains `transfer-receipt.txt`. A synchronized folder is verified locally; cloud upload completion is not checked.
 
-The staging location must have enough space for the entire generated export, plus space for a batch during transfer if both locations share a volume. The exporter does not change Windows long-path settings or destination ACLs. Applications may still have trouble opening exceptionally long final paths.
+The staging location must have enough space for the entire generated export, plus space for a batch during transfer if both locations share a volume. The exporter does not change Windows long-path settings or destination ACLs. The old 120-character destination limit has been removed; the selected parent folder must still be accessible through the Windows folder picker and PowerShell 5.1. Applications may still have trouble opening exceptionally long final paths.
 
 If transfer fails after manifest creation, retain the indicated session directory and do not edit the manifest or generated files. Correct the destination/space/access issue, then run:
 
