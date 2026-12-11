@@ -15,7 +15,7 @@ Exported KB articles may contain internal network paths, employee names, system 
 
 The included `.gitignore` reduces the chance of adding generated reports, but is **not** a complete data-loss prevention mechanism. Inspect changes before every commit.
 
-## Remote image retrieval (v3.5 preview)
+## Remote image retrieval (v3.5)
 
 When article image downloading is enabled, the exporter may retrieve images from HTTPS hosts referenced by the article HTML, including external CDNs. These assets should be treated as potentially untrusted input.
 
