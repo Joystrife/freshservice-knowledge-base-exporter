@@ -15,6 +15,39 @@ foreach ($Function in $Functions) {
     Invoke-Expression $Function.Extent.Text
 }
 
+# Backward compatibility: settings created by v3.4.2 have no output format
+# or image preferences. The GUI must not throw under StrictMode.
+$LegacySettings = @'
+{"Domain":"example.freshservice.com","SourceMode":"Automatic","OpenFolder":true,"RememberConfiguration":true,"RememberApiKey":false}
+'@ | ConvertFrom-Json
+$KnownFormats = @('HTML', 'JSON', 'DOCX', 'PDF')
+$SavedFormats = @(
+    Get-OptionalSettingValue -Settings $LegacySettings -Name 'OutputFormats' |
+        Where-Object { $_ -in $KnownFormats }
+)
+if ($SavedFormats.Count -ne 0) { throw 'Legacy settings unexpectedly returned output formats.' }
+$LegacyImages = Get-OptionalSettingValue -Settings $LegacySettings -Name 'DownloadImages'
+if ($null -ne $LegacyImages) { throw 'Legacy settings unexpectedly returned an image preference.' }
+$DefaultFormats = if ($SavedFormats.Count -gt 0) { $SavedFormats } else { @('HTML', 'JSON') }
+$DefaultImages = if ($null -ne $LegacyImages) { [bool]$LegacyImages } else { $true }
+if (($DefaultFormats -join ',') -ne 'HTML,JSON' -or -not $DefaultImages) {
+    throw 'Legacy settings defaults have changed.'
+}
+
+$CurrentSettings = @'
+{"OutputFormats":["DOCX","PDF"],"DownloadImages":false}
+'@ | ConvertFrom-Json
+$CurrentFormats = @(Get-OptionalSettingValue -Settings $CurrentSettings -Name 'OutputFormats')
+$CurrentImages = Get-OptionalSettingValue -Settings $CurrentSettings -Name 'DownloadImages'
+if (($CurrentFormats -join ',') -ne 'DOCX,PDF' -or $CurrentImages -ne $false) {
+    throw 'Current settings were not restored accurately.'
+}
+if ($null -ne (Get-OptionalSettingValue -Settings $null -Name 'OutputFormats')) {
+    throw 'Missing settings object should return null.'
+}
+Write-Host 'v3.4.x preferences migration and v3.5 option restoration: PASS'
+
+
 $Temporary = Join-Path ([IO.Path]::GetTempPath()) ('fs-kb-test-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $Temporary -Force | Out-Null
 try {
