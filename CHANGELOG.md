@@ -2,6 +2,15 @@
 
 All notable changes to Freshservice Knowledge Base Exporter are documented here.
 
+## [3.5.1-preview.2] - Development preview
+
+### Fixed during second-pass review
+- Remove the obsolete 120-character destination limit in the graphical interface; the selected folder must still be accessible to Windows.
+- Reject destinations inside the staging directory and reject unexpected staged files before starting Robocopy.
+- Validate manifest file membership and hashes, and hold the recovery-session lock until cleanup finishes.
+- Report post-transfer cleanup or automatic folder-opening problems as warnings rather than failed exports.
+- Add synthetic end-to-end coverage of deduplication, per-format counts, relative inventory paths and API failure reporting through the final transfer.
+
 ## [3.5.1-preview.1] - Development preview
 
 ### Added
