@@ -30,7 +30,7 @@ try {
     $Html = '<html><body><h1>Example article</h1><p>Paragraph with accents: éà.</p>' +
         '<p><img alt="Example" src="data:image/png;base64,' + $Base64 + '"></p>' +
         '<h2>Next section</h2><p>Second paragraph</p></body></html>'
-    $Output = Save-ArticleMedia -Html $Html -ArticleDirectory $Temporary -ArticleBaseName 'example' -TenantHost 'example.freshservice.com' -ApiHeaders @{ Authorization = 'Basic not-a-real-key' }
+    $Output = Save-ArticleMedia -Html $Html -ArticleDirectory $Temporary -ArticleBaseName 'example' -ArticleUrl 'https://example.freshservice.com/a/solutions/articles/123' -TenantHost 'example.freshservice.com' -ApiHeaders @{ Authorization = 'Basic not-a-real-key' }
     if ($Output.Downloaded -ne 1 -or $Output.Failed -ne 0) { throw 'Inline image download test failed.' }
     if ($Output.Html -notmatch 'example_media/image-001.png') { throw 'HTML source was not localized.' }
     if (-not (Test-Path -LiteralPath (Join-Path $Temporary 'example_media\image-001.png'))) { throw 'Image was not saved.' }
