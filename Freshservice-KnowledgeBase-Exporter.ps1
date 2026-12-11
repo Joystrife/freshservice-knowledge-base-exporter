@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-# Freshservice KB Export v3.5.0-preview.2: automatic Analytics inventory and SecureString-protected preferences
+# Freshservice KB Export v3.5.0: automatic Analytics inventory and SecureString-protected preferences
 
 [CmdletBinding()]
 param()
@@ -333,7 +333,7 @@ namespace FreshserviceFolderPicker {
 function Get-ExportConfiguration {
     $Settings = Read-FreshserviceSettings
     $Form = New-Object System.Windows.Forms.Form
-    $Form.Text = 'Freshservice - Knowledge Base Export v3.5.0-preview.2'
+    $Form.Text = 'Freshservice - Knowledge Base Export v3.5.0'
     $Form.Size = New-Object System.Drawing.Size(790, 780)
     $Form.StartPosition = 'CenterScreen'
     $Form.FormBorderStyle = 'FixedDialog'
@@ -2074,7 +2074,7 @@ function Export-ObjectsToXlsx {
 # -----------------------------------------------------------------------------
 
 # -----------------------------------------------------------------------------
-# Optional offline media and document outputs (v3.5.0 preview)
+# Optional offline media and document outputs (v3.5.0)
 # No credentials are transmitted to image hosts other than the configured tenant.
 # -----------------------------------------------------------------------------
 
