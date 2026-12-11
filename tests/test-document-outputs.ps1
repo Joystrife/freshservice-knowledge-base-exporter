@@ -103,3 +103,75 @@ try {
 finally {
     Remove-Item -LiteralPath $Temporary -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+
+# Staging and bounded transfer, including a real destination > MAX_PATH.
+$TestParent = Join-Path ([IO.Path]::GetTempPath()) ('fs-kb-transfer-test-' + [Guid]::NewGuid().ToString('N').Substring(0,8))
+$DeepParent = Join-Path $TestParent ('d' * 65)
+$DeepParent = Join-Path $DeepParent ('e' * 65)
+[void](New-Item -ItemType Directory -Path $DeepParent -Force)
+$Session = $null
+try {
+    $Session = New-ExportStagingSession -DestinationParent $DeepParent
+    $Nested = Join-Path $Session.Root ('category-' + ('c' * 32))
+    $Nested = Join-Path $Nested ('folder-' + ('f' * 32))
+    [void](New-Item -ItemType Directory -Path $Nested -Force)
+    $TextPath = Join-Path $Nested '12345678901_media-test.txt'
+    [IO.File]::WriteAllText($TextPath, 'synthetic long-path file')
+    $Relative = $TextPath.Substring($Session.Root.Length + 1)
+    $Expected = (Get-FileHash -LiteralPath $TextPath -Algorithm SHA256).Hash
+    $LongTarget = $Session.FinalRoot + '\' + $Relative
+    if ($LongTarget.Length -le 260) { throw 'Long-path test did not exceed MAX_PATH.' }
+    $Manifest = New-ExportTransferManifest -Staging $Session
+    if (@($Manifest.Batches).Count -ne 1) { throw 'Small export should use one transfer batch.' }
+    $Result = Complete-ExportTransfer -ManifestPath $Session.Manifest
+    if ($Result.VerifiedFiles -ne 1 -or [FsKbTransferNative]::Hash($LongTarget) -ne $Expected) {
+        throw 'Long-path transfer did not preserve content.'
+    }
+    if (Test-Path -LiteralPath $Session.Session) { throw 'Verified staging session was not cleaned.' }
+    Write-Host 'Long-path verified Robocopy transfer and staging cleanup: PASS'
+
+    # Force multiple batches and simulate corruption after manifest creation.
+    $Session = New-ExportStagingSession -DestinationParent $TestParent
+    $One = Join-Path $Session.Root 'a.txt'
+    $Two = Join-Path $Session.Root 'b.txt'
+    [IO.File]::WriteAllText($One, 'first file')
+    [IO.File]::WriteAllText($Two, 'second file')
+    $Manifest = New-ExportTransferManifest -Staging $Session -MaximumBytes 12
+    if (@($Manifest.Batches).Count -ne 2) { throw 'Expected two bounded batches.' }
+    $First = @($Manifest.Batches[0].Files)[0]
+    $Second = @($Manifest.Batches[1].Files)[0]
+    $FirstPath = Join-Path $Session.Root $First.Relative
+    $SecondPath = Join-Path $Session.Root $Second.Relative
+    $Original = [IO.File]::ReadAllBytes($SecondPath)
+    [IO.File]::WriteAllText($SecondPath, 'unexpected contents')
+    $Failed = $false
+    try { [void](Complete-ExportTransfer -ManifestPath $Session.Manifest) }
+    catch {
+        if ($_.Exception.Message -notmatch 'SHA-256 verification failed|staged file changed') { throw }
+        $Failed = $true
+    }
+    if (-not $Failed -or -not (Test-Path -LiteralPath $SecondPath) -or -not (Test-Path -LiteralPath $Session.Manifest)) {
+        throw 'Corrupt batch was not retained for recovery.'
+    }
+    if (Test-Path -LiteralPath $FirstPath) { throw 'Verified first batch should have released staging space.' }
+    if ([FsKbTransferNative]::Hash($Session.FinalRoot + '\' + $First.Relative) -ne $First.SHA256) {
+        throw 'Previously verified batch was not preserved.'
+    }
+    [IO.File]::WriteAllBytes($SecondPath, $Original)
+    $Result = Complete-ExportTransfer -ManifestPath $Session.Manifest
+    if ($Result.VerifiedFiles -ne 2 -or (Test-Path -LiteralPath $Session.Session)) {
+        throw 'Transfer-only recovery did not complete.'
+    }
+    if ([FsKbTransferNative]::Hash($Result.ExportRoot + '\' + $Second.Relative) -ne $Second.SHA256) {
+        throw 'Recovered file is not identical to the manifest.'
+    }
+    Write-Host 'Bounded transfer, integrity failure retention and transfer-only resume: PASS'
+}
+finally {
+    if ($null -ne $Session -and (Test-Path -LiteralPath $Session.Session)) {
+        Remove-Item -LiteralPath $Session.Session -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    # The runner is disposable; a legacy provider may not remove deep paths.
+    Remove-Item -LiteralPath $TestParent -Recurse -Force -ErrorAction SilentlyContinue
+}
