@@ -1,10 +1,10 @@
-# Freshservice Knowledge Base Exporter v3.5.0
+# Freshservice Knowledge Base Exporter v3.5.1-preview.1
 
 A Windows PowerShell 5.1 desktop utility for exporting Freshservice **Solutions / Knowledge Base** articles into HTML, JSON, editable Word (DOCX), and PDF, with optional locally stored article images, CSV inventories, and execution logs.
 
 The interface, progress dialogs, error messages and generated HTML metadata are in English. The exporter uses Freshservice REST API v2 and supports two ways to build the source article inventory.
 
-**Current source version:** **v3.5.0**. Read the [v3.5.0 release notes](docs/releases/v3.5.0.md) and [changelog](CHANGELOG.md). The previous [v3.4.2 release](https://github.com/Joystrife/freshservice-knowledge-base-exporter/releases/tag/v3.4.2) remains available for rollback.
+**Current branch version:** **v3.5.1-preview.1 (development preview)**. The stable v3.5.0 source remains on `main`. Read the [v3.5.0 release notes](docs/releases/v3.5.0.md) and [changelog](CHANGELOG.md). The previous [v3.4.2 release](https://github.com/Joystrife/freshservice-knowledge-base-exporter/releases/tag/v3.4.2) remains available for rollback.
 
 ## Features
 
@@ -23,6 +23,26 @@ The interface, progress dialogs, error messages and generated HTML metadata are 
 **Validation scope:** v3.5.0 passed Windows PowerShell 5.1 automated tests for syntax, inline-image localization, DOCX embedding, PDF output and security URL checks. A real Freshservice article was also exported with text and two embedded screenshots in DOCX and local image references in HTML. Complete PDF fidelity and every possible Freshservice image source have **not** been validated. Review the [known limitations](#document-and-image-handling-v350) before relying on exports for long-term records.
 
 For complete setup and troubleshooting instructions, see the [English user guide](docs/USER_GUIDE.md).
+
+## Export reliability preview (v3.5.1-preview.1)
+
+This preview stages the entire export in a unique, short, current-user local application-data directory (`%LOCALAPPDATA%\FSKB\<session>\export`). The selected destination is used for the final export, with a unique suffix on the timestamped folder name. Article inventory, API retrieval and output selection remain unchanged; article generation is still sequential.
+
+The exporter calculates a SHA-256 manifest, then uses Windows Robocopy with eight threads to copy bounded batches (normally at most 128 MiB of file contents, or one larger file). Smaller subtrees are transferred together. Each complete batch is checked against the manifest before its staged files are deleted. This avoids holding two complete exports on the same volume and avoids deleting source files before the independent integrity check. A successful export contains `transfer-receipt.txt`. A synchronized folder is verified locally; cloud upload completion is not checked.
+
+The staging location must have enough space for the entire generated export, plus space for a batch during transfer if both locations share a volume. The exporter does not change Windows long-path settings or destination ACLs. Applications may still have trouble opening exceptionally long final paths.
+
+If transfer fails after manifest creation, retain the indicated session directory and do not edit the manifest or generated files. Correct the destination/space/access issue, then run:
+
+```powershell
+.\Freshservice-KnowledgeBase-Exporter.ps1 -ResumeTransfer "C:\path\to\transfer-manifest.json"
+```
+
+This verifies already-transferred files and resumes remaining batches without API calls. Earlier verified batches may no longer be present in staging; do not delete or edit the partial destination. If extraction was interrupted before the manifest was created, the partial staging export is retained, but this transfer-only command cannot resume the extraction itself.
+
+Staging data and transfer manifests are sensitive and are not encrypted by the exporter. Keep them within your organization's authorized storage policy; remove abandoned sessions only after confirming that no recoverable data is needed.
+
+This is a development preview. Full end-to-end testing against a live tenant and destination is pending. Parallel article/PDF processing is planned separately for v3.6.0.
 
 ## Requirements
 
