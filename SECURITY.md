@@ -25,6 +25,10 @@ When article image downloading is enabled, the exporter may retrieve images from
 - Some SSO-protected images, SVG images, attachments and CSS background assets may not be available. Failed retrievals are recorded in the export log.
 - As with any bulk export, use a destination whose permissions match the confidentiality of the underlying Knowledge Base.
 
+## Temporary export storage (v3.5.1 preview)
+
+The exporter stages sensitive output under the current user's local application-data directory. These files are not encrypted by the exporter. Use only a Windows profile and destination approved for the exported data. A transfer manifest contains relative filenames, SHA-256 hashes and the selected local destination; treat it as sensitive and do not edit or share it. A failed transfer preserves remaining staged files and its recovery manifest. Verified batches may already reside only at the destination. Do not remove either location before recovery is complete. Robocopy does not use /MOVE, /MIR or /PURGE in production; the exporter deletes staged files only after verifying the corresponding batch. Local verification does not establish cloud synchronization success.
+
 ## Scope and authorization
 
 The tool retrieves article IDs from a report or the latest scheduled Analytics export, then uses the supplied Freshservice API credentials to retrieve content. Accessible results are limited by the source inventory and the credentials' permissions.
